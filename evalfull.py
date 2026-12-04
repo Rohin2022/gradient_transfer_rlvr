@@ -30,7 +30,8 @@ def main():
     for f in files:
         if True:
             d = os.path.dirname(f)
-            if os.path.exists(os.path.join(d, "summary_full.json")) or not os.path.isdir(os.path.join(d, "vllm_adapter")):
+            if os.path.exists(os.path.join(d, "summary_full.json")) or not os.path.isdir(os.path.join(d, "vllm_adapter")) \
+                    or not os.path.exists(os.path.join(d, "config.json")):     # e.g. the reliability job (no training)
                 continue
             cfg = json.load(open(os.path.join(d, "config.json")))
             todo.setdefault(cfg["model"], []).append((d, cfg))
