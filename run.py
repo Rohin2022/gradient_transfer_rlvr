@@ -14,6 +14,8 @@ def main():
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--seeds", default="0")
     ap.add_argument("--out", default="results")
+    ap.add_argument("--pool_gsm", type=float, default=None, help="share of GSM8K train prompts in the RL pool (0 = MATH only)")
+    ap.add_argument("--pool_size", type=int, default=0)
     ap.add_argument("--steps", type=int, default=0, help="override training steps; results go to a separate folder")
     a = ap.parse_args()
     FAST = not a.full
@@ -24,6 +26,10 @@ def main():
     from p6 import jobs, run_sft, run_rlvr, reliability  # noqa: E402
 
     tag = f"_s{a.steps}" if a.steps else ("_fast" if FAST else "")
+    if a.pool_gsm is not None:
+        tag = ("_nogsm" if a.pool_gsm == 0 else f"_gsm{a.pool_gsm}") + tag
+    if a.pool_size:
+        tag = f"_pool{a.pool_size}" + tag
     out = os.path.join(a.out, a.exp + tag + f"_node{a.node_id}")
 
     if a.exp == "sft":
@@ -55,6 +61,10 @@ def main():
 
     if a.steps:
         all_jobs = [dict(j, steps=a.steps) for j in all_jobs]
+    if a.pool_gsm is not None and a.exp != "sft":
+        all_jobs = [dict(j, pool_gsm_frac=a.pool_gsm) for j in all_jobs]
+    if a.pool_size:
+        all_jobs = [dict(j, pool_size=a.pool_size) for j in all_jobs]
     jobs.run_slice(all_jobs, fn, out, a.node_id, a.n_nodes, name_fn=name)
 
 

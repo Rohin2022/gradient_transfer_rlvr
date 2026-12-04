@@ -150,8 +150,10 @@ def run(cfg_over, root):
                                     pool_p=float(sc["p"].mean()), zero_signal=float(np.mean(sc["learn"] == 0)),
                                     sel_gsm=float(np.mean([pool[i]["source"] == "gsm8k" for i in sel])),
                                     sel_p=float(sc["p"][sel].mean()), in_band=int(inband.sum())))
-            print(f"[{name}] step {step}: rescored in {sum(tm.t.values()):.0f}s; selected GSM8K share "
-                  f"{np.mean([pool[i]['source'] == 'gsm8k' for i in sel]):.2f}", flush=True)
+            from collections import Counter
+            mix = Counter(pool[i]["source"] for i in sel)
+            mix = ", ".join(f"{k} {v / len(sel):.2f}" for k, v in mix.most_common())
+            print(f"[{name}] step {step}: rescored in {sum(tm.t.values()):.0f}s; selected: {mix}", flush=True)
         # ---------- train ----------
         cand = state["selected"] if state["selected"] is not None else list(range(Q))
         idx = np.random.choice(cand, size=cfg["batch"], replace=len(cand) < cfg["batch"])

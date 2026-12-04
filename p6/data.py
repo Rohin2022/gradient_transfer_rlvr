@@ -68,7 +68,7 @@ def math_numeric(max_level):
         ans = (r.get("answer") or last_boxed(r.get("solution", "")) or "")
         ans = ans.replace("\\!", "").replace(",", "").replace("$", "").strip()
         if re.fullmatch(r"-?\d+(\.\d+)?", ans):
-            out.append({"question": r["problem"], "answer": ans, "source": f"math_l{lv[0]}"})
+            out.append({"question": r["problem"], "answer": ans, "source": f"math_{r.get('type', '')}", "level": int(lv[0])})
     return out
 
 
