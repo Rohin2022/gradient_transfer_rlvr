@@ -1,6 +1,6 @@
 """Re-score finished jobs on the FULL GSM8K test set (1,319 questions) without retraining.
 Each finished job folder holds its final LoRA adapter in vllm_adapter/ (written by the final eval).
-Usage: python evalfull.py [folder globs ...]   (default: results/*)
+Usage: python evalfull.py [--slice NODE_ID/N_NODES] [folder globs ...]   (default: results/*)
 Writes summary_full.json and test_correct_full.json beside each job's summary.json."""
 import glob
 import json
@@ -17,10 +17,18 @@ def main():
     from p6.data import gsm8k, ALPACA_TMPL
     from p6.gen import reward, SYSTEM, SFT_STOPS
 
-    pats = sys.argv[1:] or ["results/*"]
+    args = sys.argv[1:]
+    node, n_nodes = 0, 1
+    if "--slice" in args:                           # --slice NODE_ID/N_NODES: this machine takes job i if i % N == NODE_ID
+        i = args.index("--slice")
+        node, n_nodes = map(int, args[i + 1].split("/"))
+        args = args[:i] + args[i + 2:]
+    pats = args or ["results/*"]
+    files = sorted(f for p in pats for f in glob.glob(os.path.join(p, "*", "summary.json")))
+    files = [f for k, f in enumerate(files) if k % n_nodes == node]
     todo = {}
-    for p in pats:
-        for f in glob.glob(os.path.join(p, "*", "summary.json")):
+    for f in files:
+        if True:
             d = os.path.dirname(f)
             if os.path.exists(os.path.join(d, "summary_full.json")) or not os.path.isdir(os.path.join(d, "vllm_adapter")):
                 continue
