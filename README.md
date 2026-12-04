@@ -37,3 +37,7 @@ Run all cells again with the same settings. Finished jobs (with `summary.json`) 
 - `p6/sft.py`: response-only loss, loss-gradient scores, SFT step.
 - `p6/run_rlvr.py`, `p6/run_sft.py`: one training job each (with resume). `p6/reliability.py`: score agreement vs group sizes.
 - `p6/jobs.py`: split a sweep across machines, merge, mean +/- SE tables, paired per-question test against random. `p6/report.py`: figures.
+
+## Presentation figures
+
+`python figures/make_figures.py` reads `results/*` and writes every slide figure (PNG, 200 dpi) plus `figures_summary.txt` to `figures/out/`. Options: `--results "dir/*"`, `--out DIR`, `--include-learnability` (off by default), `--snapshot figures/snapshot_2026-12-04.txt` (plot from a saved `run.sh report` printout). Dataset statistics need GSM8K/Alpaca text: Hugging Face `datasets` if available, otherwise the public GitHub copies.

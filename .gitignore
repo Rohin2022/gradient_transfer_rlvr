@@ -3,3 +3,4 @@ __pycache__/
 results/
 .ipynb_checkpoints/
 logs/
+figures/out/
