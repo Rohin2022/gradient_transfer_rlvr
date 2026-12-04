@@ -16,6 +16,19 @@ import re
 import numpy as np
 import torch
 
+
+def _setup_vllm_env():
+    """Set before vLLM is imported. FlashInfer's sampler compiles CUDA code on first use and
+    fails on machines without nvcc ("Could not find nvcc ... cuda_home"), so it is switched off.
+    FlashAttention is requested on Ampere/Hopper GPUs only (T4 cannot run it: vLLM picks its own)."""
+    os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
+    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8:
+        os.environ.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
+
+
+_setup_vllm_env()
+
 from .common import autocast, amp_dtype
 from .data import last_boxed
 
@@ -26,9 +39,8 @@ SYSTEM = "Please reason step by step, and put your final answer within \\boxed{}
 def rl_prompt_ids(tok, question, max_prompt=512):
     if getattr(tok, "chat_template", None):
         msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}]
-        ids = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True)
-        if isinstance(ids, dict) or hasattr(ids, "input_ids"):
-            ids = ids["input_ids"]
+        text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
+        ids = tok.encode(text, add_special_tokens=False)
     else:
         ids = tok.encode(f"Question: {question}\n{SYSTEM}\nAnswer:", add_special_tokens=False)
     return list(ids)[-max_prompt:]
@@ -91,7 +103,12 @@ class Generator:
 
     # ---- vLLM ----
     def _start_vllm(self, mem, max_len, seed):
+        _setup_vllm_env()
+        import vllm
         from vllm import LLM
+        print(f"[gen] vLLM {vllm.__version__}: attention backend request = "
+              f"{os.environ.get('VLLM_ATTENTION_BACKEND', 'vLLM default')}, FlashInfer sampler off "
+              f"(VLLM_USE_FLASHINFER_SAMPLER={os.environ['VLLM_USE_FLASHINFER_SAMPLER']})", flush=True)
         r = self.model.peft_config["default"].r
         dt = "bfloat16" if amp_dtype(self.device) == torch.bfloat16 else "float16"
         kw = dict(model=self.model.model_name, enable_lora=True, max_lora_rank=max(8, r), max_loras=1,

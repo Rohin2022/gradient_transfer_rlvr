@@ -1,6 +1,6 @@
 # Gradient-based selection experiments (fresh run, Dec 2026)
 
-Three notebooks share one small package, `p6/`. Clone the repo (or unzip), open a notebook from the top folder, set `NODE_ID` / `N_NODES` in its first code cell, and run all cells.
+Three notebooks share one small package, `p6/`. Fastest way to run: `bash run.sh rlvr|sft|groupsize NODE_ID N_NODES` (FAST settings, background, log in `logs/`). Clone the repo (or unzip), open a notebook from the top folder, set `NODE_ID` / `N_NODES` in its first code cell, and run all cells.
 
 | notebook | question | jobs |
 |---|---|---|

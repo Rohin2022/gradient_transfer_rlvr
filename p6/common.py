@@ -99,7 +99,10 @@ def load_model(model_name, seed, device, lora_r=8, lora_alpha=16):
         tok = AutoTokenizer.from_pretrained(model_name)
         if tok.pad_token_id is None:
             tok.pad_token = tok.eos_token
-        model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.float32)
+        try:
+            model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.float32)
+        except TypeError:                              # older transformers
+            model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.float32)
         eos = {tok.eos_token_id}
         ge = getattr(model, "generation_config", None)
         if ge is not None and ge.eos_token_id is not None:

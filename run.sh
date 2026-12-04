@@ -1,0 +1,15 @@
+#!/bin/bash
+# Usage: bash run.sh EXP NODE_ID N_NODES [extra args, e.g. --seeds 0,1,2 or --full]
+# EXP = sft | rlvr | groupsize.  Runs in the background; log in logs/EXP_nodeID.log
+export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
+export VLLM_USE_FLASHINFER_SAMPLER=0
+# FlashAttention needs an A100/H100; on a T4 run with NO_FA=1 bash run.sh ...
+[ -z "$NO_FA" ] && export VLLM_ATTENTION_BACKEND=FLASH_ATTN
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export TOKENIZERS_PARALLELISM=false
+cd "$(dirname "$0")"
+mkdir -p logs
+LOG=logs/$1_node$2.log
+nohup python -u run.py "$@" > "$LOG" 2>&1 &
+echo "started $1 node $2 of $3 (pid $!), log: $LOG   (follow with: tail -f $LOG)"
