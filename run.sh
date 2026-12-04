@@ -10,6 +10,7 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TOKENIZERS_PARALLELISM=false
 cd "$(dirname "$0")"
 if [ "$1" = "report" ]; then shift; python report.py "$@"; exit; fi
+if [ "$1" = "evalfull" ]; then shift; python -u evalfull.py "$@"; exit; fi
 mkdir -p logs
 LOG=logs/$1_node$2_$(date +%Y%m%d_%H%M%S).log
 nohup python -u run.py "$@" > "$LOG" 2>&1 &

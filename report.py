@@ -18,6 +18,10 @@ for d in dirs:
         if os.sep + "reliability" + os.sep in f:
             continue
         s = json.load(open(f))
+        ff = os.path.join(os.path.dirname(f), "summary_full.json")
+        if os.path.exists(ff):                       # full 1,319-question scores from evalfull.py
+            full = json.load(open(ff))
+            s.update(final_acc=full["full_acc"], base_acc=full["base_full_acc"], n_test=full["n_full"])
         exps.setdefault(exp, {})[s["name"]] = s
 
 
@@ -30,7 +34,8 @@ for exp, runs in sorted(exps.items()):
     for s in runs.values():
         cells.setdefault(s["cell"], []).append(s)
     rnd = {s["seed"]: s["final_acc"] for s in cells.get("random", [])}
-    n_test = next(iter(runs.values()))["n_test"]
+    n_test = sorted({s["n_test"] for s in runs.values()})
+    n_test = n_test[0] if len(n_test) == 1 else f"MIXED {n_test}: run evalfull on all jobs"
     print(f"\n=== {exp}   ({len(runs)} finished jobs, {n_test} test questions)")
     print(f"{'arm':58s} {'seeds':>5s} {'base':>6s} {'final':>6s} {'gain':>7s} {'±SE':>6s} {'vs rand':>8s} {'±SE':>6s}  per-seed gain")
     rows = []
