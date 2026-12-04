@@ -68,7 +68,7 @@ def main():
 
     if a.steps:
         all_jobs = [dict(j, steps=a.steps) for j in all_jobs]
-    if a.pool_gsm is not None and a.exp != "sft":
+    if a.pool_gsm is not None:
         all_jobs = [dict(j, pool_gsm_frac=a.pool_gsm) for j in all_jobs]
     if a.pool_size:
         all_jobs = [dict(j, pool_size=a.pool_size) for j in all_jobs]
