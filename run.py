@@ -14,6 +14,7 @@ def main():
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--seeds", default="0")
     ap.add_argument("--out", default="results")
+    ap.add_argument("--steps", type=int, default=0, help="override training steps; results go to a separate folder")
     a = ap.parse_args()
     FAST = not a.full
     SEEDS = [int(s) for s in a.seeds.split(",")]
@@ -22,7 +23,8 @@ def main():
 
     from p6 import jobs, run_sft, run_rlvr, reliability  # noqa: E402
 
-    out = os.path.join(a.out, a.exp + ("_fast" if FAST else "") + f"_node{a.node_id}")
+    tag = f"_s{a.steps}" if a.steps else ("_fast" if FAST else "")
+    out = os.path.join(a.out, a.exp + tag + f"_node{a.node_id}")
 
     if a.exp == "sft":
         base = dict(steps=60, pool_size=500, probe_size=32, test_size=500, eval_max_new=300) if FAST else {}
@@ -51,6 +53,8 @@ def main():
             return run_rlvr.run(j, o)
         name = lambda j: "reliability" if j.get("kind") else run_rlvr.job_name(dict(run_rlvr.RL_DEFAULTS, **j))
 
+    if a.steps:
+        all_jobs = [dict(j, steps=a.steps) for j in all_jobs]
     jobs.run_slice(all_jobs, fn, out, a.node_id, a.n_nodes, name_fn=name)
 
 
