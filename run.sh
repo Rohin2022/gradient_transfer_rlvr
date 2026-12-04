@@ -10,6 +10,7 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TOKENIZERS_PARALLELISM=false
 cd "$(dirname "$0")"
 mkdir -p logs
-LOG=logs/$1_node$2.log
+LOG=logs/$1_node$2_$(date +%Y%m%d_%H%M%S).log
 nohup python -u run.py "$@" > "$LOG" 2>&1 &
-echo "started $1 node $2 of $3 (pid $!), log: $LOG   (follow with: tail -f $LOG)"
+sleep 3
+echo "started $1 node $2 of $3 (pid $!)"; cat "$LOG"   # prints the path of the run log inside its results folder

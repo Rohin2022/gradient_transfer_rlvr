@@ -31,6 +31,13 @@ def main():
     if a.pool_size:
         tag = f"_pool{a.pool_size}" + tag
     out = os.path.join(a.out, a.exp + tag + f"_node{a.node_id}")
+    import sys, time
+    os.makedirs(out, exist_ok=True)
+    log = os.path.join(out, time.strftime("run_%Y%m%d_%H%M%S.log"))
+    print("log:", log, flush=True)
+    f = open(log, "a")
+    os.dup2(f.fileno(), 1); os.dup2(f.fileno(), 2)        # all output (vLLM's too) goes to the run's own folder
+    sys.stdout = os.fdopen(1, "w", buffering=1); sys.stderr = os.fdopen(2, "w", buffering=1)
 
     if a.exp == "sft":
         base = dict(steps=60, pool_size=500, probe_size=32, test_size=500, eval_max_new=300) if FAST else {}
