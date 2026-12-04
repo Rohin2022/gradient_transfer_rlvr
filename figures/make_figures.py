@@ -4,6 +4,8 @@ Usage (from the repo root, on the machine that has results/):
     python figures/make_figures.py                      # reads results/*, writes figures/out/
     python figures/make_figures.py --results "results/*" "other/*" --out figures/out
     python figures/make_figures.py --snapshot figures/snapshot_2026-12-04.txt   # numbers from a pasted report
+    python figures/make_figures.py --full           # full 1,319-question test set (after `bash run.sh evalfull`),
+                                                    # writes figures/out_full/ so figures/out/ is never overwritten
 
 Needs only numpy, pandas and matplotlib. The dataset statistics (and the
 difficulty breakdown by number of solution steps) also need GSM8K and Alpaca:
@@ -135,7 +137,7 @@ def exp_of(folder):
 def load_results(patterns):
     """Rows (one per finished job) and reliability summaries from results folders."""
     dirs = sorted({d for p in patterns for d in glob.glob(p) if os.path.isdir(d)})
-    rows, rel, seen = [], {}, set()
+    rows, rel, seen, missing = [], {}, set(), {}
     for d in dirs:
         exp = exp_of(d)
         for f in sorted(glob.glob(os.path.join(d, "*", "summary.json"))):
@@ -147,10 +149,20 @@ def load_results(patterns):
             seen.add((exp, s["name"]))
             r = dict(exp=exp, cell=s["cell"], seed=s["seed"], base=100 * s["base_acc"], final=100 * s["final_acc"],
                      n_test=s.get("n_test"), _dir=os.path.dirname(f), _root=d, summary=s)
+            if ARGS.full:                               # full 1,319-question scores from evalfull.py
+                ff = os.path.join(r["_dir"], "summary_full.json")
+                if not os.path.exists(ff):
+                    missing.setdefault(exp, []).append(s["name"])
+                    continue
+                full = json.load(open(ff))
+                r.update(base=100 * full["base_full_acc"], final=100 * full["full_acc"], n_test=full["n_full"])
             rows.append(r)
         f = os.path.join(d, "reliability", "summary.json")
         if os.path.exists(f):
             rel[exp] = json.load(open(f))
+    for exp, names in sorted(missing.items()):
+        note(f"--full: {len(names)} job(s) in {exp} have no summary_full.json and are LEFT OUT "
+             f"(run `bash run.sh evalfull`): {', '.join(sorted(names))}")
     return rows, rel
 
 
@@ -196,7 +208,15 @@ def frame(rows, exp, learn=False):
     return df
 
 
+def n_test_of(rows, exp):
+    n = sorted({r["n_test"] for r in rows if r["exp"] == exp and r.get("n_test")})
+    return f"{n[0]:,}" if len(n) == 1 else "/".join(f"{x:,}" for x in n)
+
+
 def save(fig, out, name):
+    if ARGS.full and name.startswith(("fig01", "fig02", "fig06", "fig07", "fig08", "fig09", "fig10")):
+        fig.text(0.995, -0.09, "FULL GSM8K test set: 1,319 questions", ha="right", va="top", fontsize=12,
+                 color=ACCENT, fontweight="bold", transform=fig.transFigure)
     p = os.path.join(out, name)
     fig.savefig(p, dpi=ARGS.dpi, bbox_inches="tight")
     plt.close(fig)
@@ -258,7 +278,7 @@ def fig_rlvr(rows, out, col, name, ylabel, title):
             f"{arm_label(c)}: {df[df.cell == c][col].mean():+.1f} ± {se(df[df.cell == c][col]):.1f} (n={len(df[df.cell == c])})"
             for c in cells))
     axs[0][0].set_ylabel(ylabel)
-    n_test = int(frame(rows, pools[0][0]).n_test.iloc[0] or 0)
+    n_test = n_test_of(rows, pools[0][0])
     fig.suptitle(title, fontsize=17, x=0.02, ha="left", y=1.02)
     fig.text(0.02, -0.03, f"Qwen2.5-0.5B-Instruct + LoRA, RLOO, 100 steps. GSM8K test, greedy, {n_test} questions. "
              "Bars: mean ± SE over n seeds; dots: seeds; grey band: ±2 pt eval noise.", fontsize=11, color=GREY, ha="left")
@@ -435,7 +455,7 @@ def fig_sft(rows, out):
     fig.suptitle("SFT on Alpaca, selected by gradient similarity to GSM8K: depth vs rescore interval",
                  fontsize=16, x=0.02, ha="left", y=1.02)
     fig.text(0.02, -0.03, "Qwen2.5-0.5B + LoRA; keep top 10% of 500 Alpaca examples; rescore every R steps. "
-             "GSM8K test (500, greedy), minus random on the same seed.\nMean ± SE over n seeds; dots: seeds. Grey band: ±2 pt evaluation noise.", fontsize=11, color=GREY, ha="left")
+             f"GSM8K test ({n_test_of(rows, panels[0][0])} questions, greedy), minus random on the same seed.\nMean ± SE over n seeds; dots: seeds. Grey band: ±2 pt evaluation noise.", fontsize=11, color=GREY, ha="left")
     fig.tight_layout()
     save(fig, out, "fig06_sft_depth_rescore.png")
 
@@ -595,12 +615,21 @@ def fig_datasets(out):
 
 # ---------------------------------------------------------------- difficulty
 def test_correct(r):
-    p = os.path.join(r.get("_dir", ""), "test_correct.json")
+    p = os.path.join(r.get("_dir", ""), "test_correct_full.json" if ARGS.full else "test_correct.json")
     return np.array(json.load(open(p))) if os.path.exists(p) else None
 
 
 def base_correct(r):
     fs = glob.glob(os.path.join(r.get("_root", ""), "base_acc_*.json"))
+    if ARGS.full:                                   # evalfull.py writes results/base_full_<model>_<eval_max_new>.json
+        try:
+            cfg = json.load(open(os.path.join(r["_dir"], "config.json")))
+            nm = f"base_full_{cfg['model'].replace('/', '_')}_{cfg.get('eval_max_new', 512)}.json"
+        except Exception:  # noqa: BLE001
+            return None
+        root = r.get("_root", "")
+        fs = [os.path.join(x, nm) for x in (os.path.dirname(root.rstrip("/")), root, "results")]
+        fs = [f for f in fs if os.path.exists(f)]
     n = r.get("n_test")
     for f in fs:
         c = json.load(open(f)).get("correct")
@@ -642,7 +671,7 @@ def fig_difficulty(rows, out):
     fig10_difficulty_steps_<exp>: accuracy change by number of steps in the reference solution."""
     exps = [e for e in DIFF_EXPS if difficulty_rows(rows, e[0])]
     if not exps:
-        note("fig09/fig10: skipped (needs test_correct.json per run and base_acc_*.json in the results folders; "
+        note("fig09/fig10: skipped (needs test_correct.json (test_correct_full.json with --full) per run and base_acc_*.json in the results folders; "
              "--snapshot has no per-question data)"); return
     for exp, tag, ttl in exps:
         dr = difficulty_rows(rows, exp)
@@ -713,7 +742,7 @@ def fig_difficulty(rows, out):
         ax.legend(frameon=False, fontsize=12, loc="best", ncol=1)
         ax.set_title(f"{ttl}: change by problem difficulty", loc="left")
         fig.text(0.01, -0.02, "GSM8K test questions grouped by the number of lines in the reference solution. "
-                 "Mean ± SE over seeds (n); groups of ~120 questions are noisy (±4 pt).",
+                 "Mean ± SE over seeds (n); small groups are noisy.",
                  fontsize=11, color=GREY, ha="left")
         fig.tight_layout()
         save(fig, out, f"fig10_difficulty_steps_{tag}.png")
@@ -780,20 +809,26 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--results", nargs="+", default=["results/*"], help="results folder globs (default results/*)")
     ap.add_argument("--snapshot", default=None, help="use a saved `run.sh report` text instead of results folders")
-    ap.add_argument("--out", default="figures/out")
+    ap.add_argument("--out", default=None, help="default figures/out, or figures/out_full with --full")
+    ap.add_argument("--full", action="store_true",
+                    help="use the full 1,319-question scores from `bash run.sh evalfull` (summary_full.json)")
     ap.add_argument("--dpi", type=int, default=200)
     ap.add_argument("--include-learnability", action="store_true", help="also show learnability arms (off by default)")
     ap.add_argument("--no-datasets", action="store_true", help="skip figures that need GSM8K/Alpaca text")
     ap.add_argument("--tokenizer", default=None, help="e.g. Qwen/Qwen2.5-0.5B to count tokens instead of words")
     ap.add_argument("--cache", default=os.path.expanduser("~/.cache/p6_figures"), help="download cache for GitHub copies")
     ARGS = ap.parse_args()
+    if ARGS.out is None:
+        ARGS.out = "figures/out_full" if ARGS.full else "figures/out"
+    if ARGS.full and ARGS.snapshot:
+        sys.exit("--full reads summary_full.json from results folders; it cannot be combined with --snapshot")
     os.makedirs(ARGS.out, exist_ok=True)
     if ARGS.snapshot:
         rows, rel = load_snapshot(ARGS.snapshot)
         note(f"source: snapshot {ARGS.snapshot} ({len(rows)} runs)")
     else:
         rows, rel = load_results(ARGS.results)
-        note(f"source: {ARGS.results} ({len(rows)} finished runs, reliability in: {sorted(rel) or 'none'})")
+        note(f"source: {ARGS.results}{' [FULL 1,319-question test set]' if ARGS.full else ''} ({len(rows)} finished runs, reliability in: {sorted(rel) or 'none'})")
     if not rows and not rel:
         sys.exit("no results found; pass --results or --snapshot")
     note(f"experiments: {sorted({r['exp'] for r in rows})}")
