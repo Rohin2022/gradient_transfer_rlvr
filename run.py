@@ -1,6 +1,13 @@
 """Run one slice of an experiment without a notebook.
 Usage: python run.py EXP NODE_ID N_NODES [--full] [--seeds 0,1,2]
-EXP is sft, rlvr or groupsize. FAST settings unless --full. Finished jobs are skipped."""
+EXP is sft, rlvr or groupsize. FAST settings unless --full. Finished jobs are skipped.
+
+Domain sweep (results in results_domains/ unless --out is given):
+  python run.py mixed    NODE_ID N_NODES --full [--seeds 0,1,2] [--tiers 1,2] [--arms CELL,CELL] [--list]
+  python run.py mathonly NODE_ID N_NODES --full ...      (same arms on the MATH-only pool)
+  python run.py datacheck                                 (build both pools, test every reward checker)
+  python run.py evalcurve NODE_ID N_NODES --dirs "results/rlvr_nogsm_probe512xdef_node*"
+  --smoke runs the domain sweep with a tiny random model on made-up data on the CPU."""
 import argparse
 import os
 
@@ -8,12 +15,24 @@ import os
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("exp", choices=["sft", "rlvr", "groupsize"])
-    ap.add_argument("node_id", type=int)
-    ap.add_argument("n_nodes", type=int)
+    ap.add_argument("exp", choices=["sft", "rlvr", "groupsize", "mixed", "mathonly", "mathfrac", "datacheck", "evalcurve"])
+    ap.add_argument("node_id", type=int, nargs="?", default=0)
+    ap.add_argument("n_nodes", type=int, nargs="?", default=1)
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--seeds", default="0")
-    ap.add_argument("--out", default="results")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--tiers", default="1,2", help="domain sweep: arm tiers to run (1 core, 2 knobs, 3 top-5%%)")
+    ap.add_argument("--arms", default="", help="domain sweep: only these cells (names as printed by --list)")
+    ap.add_argument("--list", action="store_true", help="domain sweep: print arms, budgets and node assignment, then exit")
+    ap.add_argument("--smoke", action="store_true", help="domain sweep: tiny random model, made-up data, CPU")
+    ap.add_argument("--mix", default="", help="mixed pool weights, e.g. math:0.3,svamp:0.2,countdown:0.15,knights:0.15,arc:0.2")
+    ap.add_argument("--no_rescore_ckpt", action="store_true", help="domain sweep: skip the full checkpoint before each rescore")
+    ap.add_argument("--fracs", default="0,0.1,0.25,0.5,1", help="mathfrac: MATH shares of the pool")
+    ap.add_argument("--distractors", default="arc", help="mathfrac: distractor domains (e.g. arc or arc,knights)")
+    ap.add_argument("--eqc", action="store_true", help="mathfrac: add the equal-compute random arm")
+    ap.add_argument("--na", action="store_true", help="mathfrac: add the noise-aware gradient arm")
+    ap.add_argument("--no_screen", action="store_true", help="mathfrac: skip the no-training screen job")
+    ap.add_argument("--dirs", default="", help="evalcurve: comma-separated globs of results folders")
     ap.add_argument("--pool_gsm", type=float, default=None, help="share of GSM8K train prompts in the RL pool (0 = MATH only)")
     ap.add_argument("--pool_size", type=int, default=0)
     ap.add_argument("--steps", type=int, default=0, help="override training steps; results go to a separate folder")
@@ -25,6 +44,9 @@ def main():
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
+    if a.exp in ("mixed", "mathonly", "mathfrac", "datacheck", "evalcurve"):
+        return domain_sweep(a, SEEDS)
+    a.out = a.out or "results"
     from p6 import jobs, run_sft, run_rlvr, reliability  # noqa: E402
 
     tag = f"_s{a.steps}" if a.steps else ("_fast" if FAST else "")
@@ -81,6 +103,85 @@ def main():
     if a.probeG:
         all_jobs = [dict(j, probeG=a.probeG) if j.get("method") == "grad" else j for j in all_jobs]
     jobs.run_slice(all_jobs, fn, out, a.node_id, a.n_nodes, name_fn=name)
+
+
+def _redirect(out):
+    import sys, time
+    os.makedirs(out, exist_ok=True)
+    log = os.path.join(out, time.strftime("run_%Y%m%d_%H%M%S.log"))
+    print("log:", log, flush=True)
+    f = open(log, "a")
+    os.dup2(f.fileno(), 1); os.dup2(f.fileno(), 2)
+    sys.stdout = os.fdopen(1, "w", buffering=1); sys.stderr = os.fdopen(2, "w", buffering=1)
+
+
+def domain_sweep(a, SEEDS):
+    from p6 import domains as DOM
+    mode = "smoke" if a.smoke else ("full" if a.full else "fast")
+    if a.exp == "datacheck":
+        from p6.sweep_domains import settings
+        from p6.run_mixed import MIX_DEFAULTS
+        ok = True
+        for setup in ("mixed", "math"):
+            base, P = settings(mode)
+            cfg = dict(MIX_DEFAULTS, **base, setup=setup, probe_size=P["L"], mix=DOM.parse_mix(a.mix))
+            ok &= DOM.datacheck(cfg)
+        raise SystemExit(0 if ok else 1)
+    if a.exp == "evalcurve":
+        import glob
+        from p6 import run_mixed
+        dirs = sorted(d for pat in a.dirs.split(",") if pat for top in glob.glob(pat)
+                      for d in glob.glob(os.path.join(top, "*")) if os.path.isdir(d))
+        mine = [d for i, d in enumerate(dirs) if i % a.n_nodes == a.node_id]
+        print(f"evalcurve node {a.node_id}/{a.n_nodes}: {len(mine)} of {len(dirs)} job folders", flush=True)
+        run_mixed.evalcurve(mine)
+        return
+    from p6 import jobs, sweep_domains as SW, run_mixed
+    setup = "math" if a.exp == "mathonly" else "mixed"
+    tiers = tuple(int(t) for t in a.tiers.split(","))
+    if a.exp == "mathfrac":
+        fracs = tuple(float(f) for f in a.fracs.split(","))
+        dis = tuple(a.distractors.split(","))
+        for d in dis:
+            assert d in DOM.DOMAINS and d != "math", f"distractor {d} must be one of {DOM.DOMAINS[1:]}"
+        cells, budgets = SW.mathfrac_arms(mode, fracs, dis, a.eqc, a.na, not a.no_screen)
+    else:
+        cells, budgets = SW.arms(mode, tiers, setup)
+    for c in cells:
+        if a.exp == "mixed":
+            c["mix"] = DOM.parse_mix(a.mix)
+        if a.no_rescore_ckpt:
+            c["rescore_ckpt"] = False
+    all_jobs = [j for j in jobs.expand(cells, SEEDS) if not (j.get("screen_only_seed0") and j["seed"] != SEEDS[0])]
+    cellname = lambda j: run_mixed.job_name(dict(run_mixed.MIX_DEFAULTS, **j)).rsplit("_s", 1)[0]
+    if a.arms:
+        want = set(a.arms.split(","))
+        unknown = want - {cellname(j) for j in all_jobs}
+        assert not unknown, f"unknown arms {unknown}; see --list"
+        all_jobs = [j for j in all_jobs if cellname(j) in want]
+    mine, loads = jobs.balanced_slice(all_jobs, SW.est_cost, a.node_id, a.n_nodes)
+    tag = {"full": "", "fast": "_fast", "smoke": "_smoke"}[mode]
+    if a.exp == "mathfrac" and a.distractors != "arc":
+        tag = "_" + a.distractors.replace(",", "+") + tag
+    if a.mix and a.exp == "mixed":
+        tag = "_mix" + a.mix.replace(":", "").replace(",", "_").replace(".", "") + tag
+    out = os.path.join(a.out or "results_domains", a.exp + tag + f"_node{a.node_id}")
+    if a.list:
+        print(f"{a.exp} ({mode}), tiers {tiers}: {len(all_jobs)} jobs over {a.n_nodes} nodes -> {out}")
+        print("planned answers (training + selection), per job:")
+        for k, v in budgets.items():
+            print(f"  {k:55s} {v:8d}")
+        print("relative load per node:", [round(x / max(loads), 2) for x in loads])
+        for n in range(a.n_nodes):
+            m_, _ = jobs.balanced_slice(all_jobs, SW.est_cost, n, a.n_nodes)
+            print(f"node {n}:", ", ".join(run_mixed.job_name(dict(run_mixed.MIX_DEFAULTS, **j)) for j in m_))
+        return
+    _redirect(out)
+    from p6.common import write_json
+    write_json(os.path.join(out, "sweep_plan.json"), dict(exp=a.exp, mode=mode, tiers=tiers, seeds=SEEDS,
+                                                          budgets=budgets, node=a.node_id, n_nodes=a.n_nodes,
+                                                          jobs=[run_mixed.job_name(dict(run_mixed.MIX_DEFAULTS, **j)) for j in mine]))
+    jobs.run_slice(mine, run_mixed.run, out, 0, 1, name_fn=lambda j: run_mixed.job_name(dict(run_mixed.MIX_DEFAULTS, **j)))
 
 
 # vLLM starts its engine with 'spawn', which re-imports this file: the guard stops it from running again.

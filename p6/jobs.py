@@ -96,3 +96,17 @@ def mcnemar_pooled(rows, cell, baseline="random"):
         b += sum(1 for u, v in zip(x, y) if u and not v); c += sum(1 for u, v in zip(x, y) if v and not u)
     p = binomtest(b, b + c).pvalue if b + c else float("nan")
     return dict(cell=cell, wins=b, losses=c, p_value=p)
+
+
+def balanced_slice(jobs, cost_fn, node_id, n_nodes):
+    """Deterministic load balancing: seeds in order (so every node finishes seed 0 first);
+    within a seed, longest jobs first, each to the node with the least total estimated cost.
+    Every node computes the same assignment from the same job list."""
+    loads = [0.0] * n_nodes
+    assign = {i: [] for i in range(n_nodes)}
+    for s in sorted({j.get("seed", 0) for j in jobs}):
+        group = sorted([j for j in jobs if j.get("seed", 0) == s], key=lambda j: -cost_fn(j))
+        for j in group:
+            n = min(range(n_nodes), key=lambda i: (loads[i], i))
+            assign[n].append(j); loads[n] += cost_fn(j)
+    return assign[node_id], loads
