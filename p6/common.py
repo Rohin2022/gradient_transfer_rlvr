@@ -136,10 +136,34 @@ def n_layers(model):
     return max(lora_params_by_layer(model)) + 1
 
 
+GRAD_MODE = "lora"    # "full": scoring gradients cover every base-model weight instead of the LoRA adapters
+
+
+def set_grad_mode(mode):
+    """'lora' (default): gradients over the LoRA A/B matrices. 'full': gradients over all
+    base-model weights (embeddings / tied output head, attention, MLP, norms), as in GradAlign.
+    With LoRA B = 0 (or a loaded LoRA checkpoint) this is the full gradient at the current
+    (merged) weights. Only for scoring; training still updates the LoRA adapters."""
+    global GRAD_MODE
+    assert mode in ("lora", "full"), mode
+    GRAD_MODE = mode
+
+
 def set_grad_depth(model, depth):
     """Only LoRA params in the top `depth` blocks require grad (None = all).
     Returns the list of params that require grad, in layer order. Autograd then stops
-    at block L - depth, so shallow scoring really is cheaper."""
+    at block L - depth, so shallow scoring really is cheaper.
+    In 'full' grad mode (set_grad_mode) and depth None: every base weight requires grad and the
+    LoRA params do not; set_grad_mode('lora') + set_grad_depth(model, None) restores training."""
+    if GRAD_MODE == "full" and depth is None:
+        params = []
+        for n, p in model.named_parameters():
+            full = "lora_" not in n
+            p.requires_grad_(full)
+            if full:
+                params.append(p)
+        return params
+    assert GRAD_MODE == "lora", "full-gradient mode supports depth=None only"
     by = lora_params_by_layer(model)
     L = len(by)
     depth = None if (depth is None or depth >= L) else depth

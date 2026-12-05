@@ -68,6 +68,8 @@ def main():
                     help="learnable: only candidates whose screening answers were mixed right/wrong")
     ap.add_argument("--screenG", type=int, default=8)
     ap.add_argument("--depth", type=int, default=None)
+    ap.add_argument("--grad_mode", choices=["lora", "full"], default="lora",
+                    help="full = gradients over all base-model weights (as in GradAlign), not the LoRA adapters")
     ap.add_argument("--backend", default=DEFAULTS["backend"])
     ap.add_argument("--max_new", type=int, default=DEFAULTS["max_new"])
     ap.add_argument("--ckpt", default=None, help="optional mid-training ckpt.pt to test at")
@@ -97,11 +99,18 @@ def main():
         gen.weights_changed()
         print("loaded checkpoint at step", st["step"])
 
+    if args.grad_mode == "full":
+        assert args.depth is None, "--grad_mode full needs --depth unset"
+        C.set_grad_mode("full")
+        n_par = sum(p.numel() for p in C.set_grad_depth(model, None))
+        print(f"full-parameter gradients: {n_par / 1e6:.1f}M numbers per gradient "
+              f"({4 * n_par / 2 ** 30:.2f} GiB in fp32)", flush=True)
+
     rng = np.random.default_rng(args.seed)
     t0 = time.time()
     n = len(probe)
     print(f"probe {n} questions x {cfg['probeG']} answers, pool {len(pool)}, candidates {args.n_cand}, "
-          f"G {Gs} x {args.reps} re-samples, depth {cfg['depth']}", flush=True)
+          f"G {Gs} x {args.reps} re-samples, depth {cfg['depth']}, gradients over {args.grad_mode} params", flush=True)
 
     # ============ 1. probe halves ============
     perm = rng.permutation(n)

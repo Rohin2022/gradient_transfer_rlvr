@@ -52,9 +52,14 @@ def spearman(a, b):
     return float(ra @ rb / d) if d > 0 else float("nan")
 
 
-def cos(a, b):
-    a, b = a.flatten().double(), b.flatten().double()
-    return float(a @ b / (a.norm() * b.norm() + 1e-30))
+def cos(a, b, chunk=1 << 24):
+    """Cosine in double precision, in chunks so ~500M-entry full gradients do not need a full double copy."""
+    a, b = a.flatten(), b.flatten()
+    ab = aa = bb = 0.0
+    for i in range(0, a.numel(), chunk):
+        x, y = a[i:i + chunk].double(), b[i:i + chunk].double()
+        ab += float(x @ y); aa += float(x @ x); bb += float(y @ y)
+    return ab / (np.sqrt(aa * bb) + 1e-30)
 
 
 def agree(a, b, mask, k, rng):
