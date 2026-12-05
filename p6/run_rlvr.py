@@ -34,7 +34,27 @@ RL_DEFAULTS = dict(
     G=8, batch=16, steps=60, lr=5e-5, clip=1.0, micro=16, lora_r=8, lora_alpha=16,
     method="random", depth=None, R=10, candG=8, probeG=16, probe_ema=0.5, top_frac=0.15, score="cos", p_band=(0.2, 0.8),
     backend="auto", gen_batch=512, vllm_mem=0.30, eval_every=0, ckpt_every=5,
+    save_every=10, sketch_dim=8192,   # LoRA snapshot every N steps; candidate-gradient sketch size (0 = off)
 )
+
+
+def _ranks(x):
+    r = np.empty(len(x)); r[np.argsort(x, kind="mergesort")] = np.arange(len(x)); return r
+
+
+def _spearman(a, b):
+    ra, rb = _ranks(a) - (len(a) - 1) / 2, _ranks(b) - (len(b) - 1) / 2
+    d = float(np.sqrt((ra @ ra) * (rb @ rb)))
+    return float(ra @ rb / d) if d > 0 else float("nan")
+
+
+def _cos(a, b):
+    a, b = a.flatten().float(), b.flatten().float()
+    return float(a @ b / (a.norm() * b.norm() + 1e-30))
+
+
+def _save_lora(path, model):
+    torch.save({n: p.detach().cpu() for n, p in model.named_parameters() if "lora_" in n}, path)
 
 
 def job_name(cfg):
@@ -85,6 +105,10 @@ def run(cfg_over, root):
     probe, pool, test = D.rl_sets(cfg)
     for x in probe + pool + test:
         x["ids"] = rl_prompt_ids(tok, x["question"], cfg["max_prompt"])
+    for fname, items in (("pool.json", pool), ("probe.json", probe)):   # index -> question, for later analysis
+        if not os.path.exists(os.path.join(out, fname)):
+            C.write_json(os.path.join(out, fname), [dict(i=i, source=x.get("source", ""), question=x["question"],
+                                                         answer=x["answer"]) for i, x in enumerate(items)])
     gen = get_generator(model, tok, device, cfg["backend"], out, cfg["gen_batch"], cfg["vllm_mem"],
                     max_model_len=cfg["max_prompt"] + max(cfg["max_new"], cfg["eval_max_new"]) + 8, seed=cfg["seed"])
     params = C.trainable_lora(model)
@@ -105,6 +129,9 @@ def run(cfg_over, root):
     Q = len(pool)
     k = max(cfg["batch"], int(round(cfg["top_frac"] * Q)))
     t_job = time.time()
+    sketch = None
+    state.setdefault("consist", []); state.setdefault("prev_score", None); state.setdefault("prev_gT_new", None)
+    state.setdefault("train_counts", [0] * Q)
 
     while state["step"] < cfg["steps"]:
         step = state["step"]
@@ -116,17 +143,30 @@ def run(cfg_over, root):
             s = (E @ torch.nn.functional.normalize(P.mean(0), dim=0)).numpy()
             state["selected"] = np.argsort(-s)[:k].tolist()
         if rescore:
+            # full checkpoint (LoRA + optimizer + RNG + state) of the model BEFORE this rescore, so the
+            # scoring or the rest of training can be redone from here without retraining
+            C.save_ckpt(os.path.join(out, f"ckpt_before_rescore_step{step}.pt"), model, opt, scaler, state)
             tm = C.Timer(device)
             need = m not in ("learn", "learn_random")
             gT = None
+            probe_info = {}
             if need:
                 gT_new, probe_r = rl.probe_gradient(model, gen, probe, cfg["probeG"], cfg["depth"], device, cfg, tm)
                 if state["gT"] is not None and cfg["probe_ema"]:
                     gT = cfg["probe_ema"] * state["gT"].to(device) + (1 - cfg["probe_ema"]) * gT_new
                 else:
                     gT = gT_new
+                if cfg["sketch_dim"] and sketch is None:
+                    sketch = rl.CountSketch(gT_new.numel(), cfg["sketch_dim"], device)
+                probe_info = dict(probe_reward=float(probe_r),
+                                  probe_cos_prev_raw=_cos(gT_new.cpu(), state["prev_gT_new"]) if state["prev_gT_new"] is not None else None,
+                                  probe_cos_prev_ema=_cos(gT.cpu(), state["gT"]) if state["gT"] is not None else None)
+                torch.save(dict(step=step, gT_new=gT_new.detach().half().cpu(), gT=gT.detach().half().cpu(), **probe_info),
+                           os.path.join(out, f"probe_step{step}.pt"))
+                state["prev_gT_new"] = gT_new.detach().cpu()
                 state["gT"] = gT.cpu()
-            sc = rl.score_pool(model, gen, pool, gT, cfg["candG"], cfg["depth"], device, cfg, tm, need_grad=need)
+            sc = rl.score_pool(model, gen, pool, gT, cfg["candG"], cfg["depth"], device, cfg, tm, need_grad=need,
+                               sketch=sketch)
             lo, hi = cfg["p_band"]
             inband = (sc["p"] > lo) & (sc["p"] < hi)
             if m == "learn":
@@ -141,15 +181,32 @@ def run(cfg_over, root):
             sel = np.argsort(-s)[:k]
             if m == "learn_random" and inband.sum() >= cfg["batch"]:
                 sel = np.flatnonzero(inband)               # all in-band prompts, uniformly
+            prev_sel, prev_s = state["selected"], state["prev_score"]
+            cons = dict(step=step, k=int(len(sel)))
+            if prev_sel is not None:
+                ov = len(set(sel.tolist()) & set(prev_sel))
+                cons.update(overlap_prev=ov / len(sel), jaccard_prev=ov / len(set(sel.tolist()) | set(prev_sel)))
+            if prev_s is not None:
+                cons["spearman_prev"] = _spearman(s, np.asarray(prev_s))
+            if state["consist"]:
+                first = state["consist"][0]["selected"]
+                cons["overlap_first"] = len(set(sel.tolist()) & set(first)) / len(sel)
+            cons.update(probe_info)
+            state["consist"].append(dict(cons, selected=sel.tolist()))
+            C.log_jsonl(os.path.join(out, "selection.jsonl"), dict(cons, selected=sel.tolist(),
+                                                                  selected_p=sc["p"][sel].tolist()))
+            state["prev_score"] = s.tolist()
             state["selected"] = sel.tolist(); state["last_score"] = step
             c = state["cost"]
             c["score_gen"] += tm.t.get("gen", 0); c["score_bwd"] += tm.t.get("bwd", 0); c["n_rescores"] += 1
             c["score_seqs"] += Q * cfg["candG"] + (len(probe) * cfg["probeG"] if need else 0)
-            np.savez_compressed(os.path.join(out, f"scores_step{step}.npz"), **{a: b for a, b in sc.items()})
+            np.savez_compressed(os.path.join(out, f"scores_step{step}.npz"), score=s, selected=sel,
+                                **{a: b for a, b in sc.items()})
             C.log_jsonl(mpath, dict(step=step, rescore=True, gen_s=tm.t.get("gen", 0), bwd_s=tm.t.get("bwd", 0),
                                     pool_p=float(sc["p"].mean()), zero_signal=float(np.mean(sc["learn"] == 0)),
                                     sel_gsm=float(np.mean([pool[i]["source"] == "gsm8k" for i in sel])),
-                                    sel_p=float(sc["p"][sel].mean()), in_band=int(inband.sum())))
+                                    sel_p=float(sc["p"][sel].mean()), in_band=int(inband.sum()),
+                                    **{a: b for a, b in cons.items() if a not in ("step", "k")}))
             from collections import Counter
             mix = Counter(pool[i]["source"] for i in sel)
             mix = ", ".join(f"{k} {v / len(sel):.2f}" for k, v in mix.most_common())
@@ -161,7 +218,9 @@ def run(cfg_over, root):
         st = rl.train_step(model, gen, opt, scaler, [pool[i] for i in idx], device, cfg)
         state["cost"]["train"] += time.time() - t0
         state["step"] += 1
-        rec = dict(step=state["step"], **st, step_s=time.time() - t0,
+        for i in idx:
+            state["train_counts"][int(i)] += 1
+        rec = dict(step=state["step"], **st, step_s=time.time() - t0, batch_idx=[int(i) for i in idx],
                    batch_gsm=float(np.mean([pool[i]["source"] == "gsm8k" for i in idx])))
         if cfg["eval_every"] and state["step"] % cfg["eval_every"] == 0 and state["step"] < cfg["steps"]:
             acc, _ = gsm8k_accuracy(gen, test, cfg["eval_max_new"]); rec["test_acc"] = acc
@@ -170,6 +229,8 @@ def run(cfg_over, root):
         if state["step"] % 5 == 0:
             print(f"[{name}] step {state['step']}/{cfg['steps']} reward {st['train_reward']:.3f} "
                   f"({rec['step_s']:.1f}s/step)", flush=True)
+        if state["step"] == cfg["steps"] or (cfg["save_every"] and state["step"] % cfg["save_every"] == 0):
+            _save_lora(os.path.join(out, f"lora_step{state['step']}.pt"), model)
         if state["step"] % cfg["ckpt_every"] == 0 or state["step"] == cfg["steps"]:
             C.save_ckpt(ck, model, opt, scaler, state)
 
@@ -179,6 +240,8 @@ def run(cfg_over, root):
                 depth=cfg["depth"], R=cfg["R"], candG=cfg["candG"], probeG=cfg["probeG"], top_frac=cfg["top_frac"],
                 base_acc=base["acc"], final_acc=acc, gain=acc - base["acc"], n_test=len(test),
                 cost=state["cost"], evals=state["evals"], backend=gen.backend,
+                selection_consistency=[{a: b for a, b in c.items() if a != "selected"} for c in state["consist"]],
+                train_counts=state["train_counts"],
                 minutes_this_session=(time.time() - t_job) / 60)
     C.write_json(os.path.join(out, "test_correct.json"), correct)
     C.write_json(os.path.join(out, "summary.json"), summ)

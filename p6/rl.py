@@ -102,15 +102,33 @@ def probe_gradient(model, gen, probe, G, depth, device, cfg, tm):
     return gT, float(np.mean(rs))
 
 
-def score_pool(model, gen, pool, gT, G, depth, device, cfg, tm, need_grad=True):
+class CountSketch:
+    """Fixed random projection of a flat gradient to `dim` numbers (bucket hashing with random
+    signs). Inner products between sketches are unbiased estimates of the true inner products,
+    so saved sketches let us re-score candidates against other probes later without retraining."""
+    def __init__(self, n, dim, device, seed=12345):
+        gen = torch.Generator().manual_seed(seed)
+        self.dim = dim
+        self.bucket = torch.randint(0, dim, (n,), generator=gen).to(device)
+        self.sign = (torch.randint(0, 2, (n,), generator=gen).float() * 2 - 1).to(device)
+
+    def __call__(self, g):
+        out = torch.zeros(self.dim, device=g.device, dtype=torch.float32)
+        return out.index_add_(0, self.bucket, g.float() * self.sign)
+
+
+def score_pool(model, gen, pool, gT, G, depth, device, cfg, tm, need_grad=True, sketch=None):
     """For every pool prompt: G answers -> rewards, learnability p(1-p) and (if need_grad)
-    dot and cosine with the probe gradient gT (which must use the same depth)."""
+    dot and cosine with the probe gradient gT (which must use the same depth).
+    With `sketch`, also returns out["sketch"]: a (Q, dim) float16 sketch of each candidate gradient."""
     params = set_grad_depth(model, depth) if need_grad else None
     with tm("gen"):
         comps = gen.generate([x["ids"] for x in pool], G, cfg["max_new"])
     Q = len(pool)
     out = dict(p=np.zeros(Q), dot=np.zeros(Q), cos=np.zeros(Q), norm=np.zeros(Q))
     gTn = float(gT.norm()) if gT is not None else 0.0
+    if sketch is not None and need_grad:
+        out["sketch"] = np.zeros((Q, sketch.dim), np.float16)
     with tm("bwd"):
         for q, (x, cs) in enumerate(zip(pool, comps)):
             r = rewards_for(gen, cs, x["answer"]); out["p"][q] = r.mean()
@@ -118,6 +136,8 @@ def score_pool(model, gen, pool, gT, G, depth, device, cfg, tm, need_grad=True):
                 g = group_grad(model, params, x, cs, r, device, cfg)
                 if g is not None:
                     out["dot"][q] = float(g @ gT); out["norm"][q] = float(g.norm())
+                    if "sketch" in out:
+                        out["sketch"][q] = sketch(g).cpu().numpy().astype(np.float16)
     out["cos"] = np.where(out["norm"] > 0, out["dot"] / (out["norm"] * gTn + 1e-30), 0.0)
     out["learn"] = out["p"] * (1 - out["p"])
     if need_grad:
@@ -173,4 +193,5 @@ def train_step(model, gen, opt, scaler, items, device, cfg):
         scaler.update()
         gen.weights_changed()
     return dict(train_reward=float(np.mean(rs)), active_frac=active / len(items),
+                prompt_rewards=[float(v) for v in rs],
                 mean_len=float(np.mean([len(c) for cs in comps for c in cs])))
