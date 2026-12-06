@@ -5,3 +5,4 @@ results/
 logs/
 figures/out/
 figures/out_full/
+format_check*.txt
