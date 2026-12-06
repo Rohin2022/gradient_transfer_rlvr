@@ -77,11 +77,31 @@ def est_cost(cfg):
     return a + n_ev * 0.5 * ((c["test_size"] or 1319) + 5 * c["domain_eval_size"]) + 3000
 
 
+def gradalign_tag(over):
+    """Short job-name suffix for the GradAlign-style knobs (empty when all are at their defaults)."""
+    t = ""
+    if over.get("corrupt"):
+        t += f"_corrupt{over['corrupt']:g}"
+    if over.get("temperature", 1.0) != 1.0 or over.get("top_p", 1.0) != 1.0:
+        t += f"_T{over.get('temperature', 1.0):g}p{over.get('top_p', 1.0):g}"
+    if over.get("loss_agg", "sum") != "sum":
+        t += f"_{over['loss_agg']}"
+    if over.get("max_new"):
+        t += f"_len{over['max_new']}"
+    if over.get("model"):
+        t += "_" + over["model"].split("/")[-1].replace("Qwen2.5-", "q").replace("-Instruct", "i")
+    if over.get("top_frac"):
+        t += f"_top{over['top_frac']:g}"
+    return t
+
+
 def mathfrac_arms(mode="full", fracs=(0.0, 0.1, 0.25, 0.5, 1.0), distractors=("arc",), eqc=False, na=False,
-                  screen=True, needle="math", screen_only=False, screen_candG=16, candG=8, probe_size=None):
+                  screen=True, needle="math", screen_only=False, screen_candG=16, candG=8, probe_size=None, over=None):
     """Needle-share dose-response (needle = MATH by default, or GSM8K train items outside the probe for
-    the in-task regime). The pool is the needle (share f) + distractor domains (the rest, split
-    equally); the probe stays GSM8K. Per share: a no-training screen (seed 0 only; AUC of each score for
+    the in-task regime, or Countdown with a Countdown probe and test: GradAlign's scenario 2). The pool is
+    the needle (share f) + distractor domains (the rest, split equally); the probe is GSM8K (Countdown for
+    needle countdown). `over` sets GradAlign-style knobs for every arm (corrupt, temperature, top_p,
+    loss_agg, max_new, model, top_frac) and adds them to the job names. Per share: a no-training screen (seed 0 only; AUC of each score for
     MATH vs distractor, split-half ICC), then random, learnability and gradient cosine (probe L) at the
     same steps; --na adds the noise-aware arm, --eqc the equal-compute random arm."""
     base, P = settings(mode)
@@ -92,11 +112,15 @@ def mathfrac_arms(mode="full", fracs=(0.0, 0.1, 0.25, 0.5, 1.0), distractors=("a
         for d in distractors:
             if 1 - f > 0:
                 mix[d] = mix.get(d, 0) + (1 - f) / len(distractors)
-        pre = "m" if needle == "math" else "g"
-        tag = f"{pre}{f:g}-{'+'.join(distractors)}" if f < 1 else f"{pre}1"
-        b = dict(base, setup="mixed", mix=mix, tag=tag, probe_size=probe_size or P["L"], needle=needle)
-        g = dict(b, method="grad", depth=None, candG=candG, probeG=16, probe_ema=0.5, top_frac=0.15, score="cos")
-        cs = [dict(b, method="random"), dict(b, method="learn", candG=candG, top_frac=0.15), g]
+        pre = {"math": "m", "gsm8k": "g", "countdown": "c"}[needle]
+        ov = dict(over or {})
+        tag = (f"{pre}{f:g}-{'+'.join(distractors)}" if f < 1 else f"{pre}1") + gradalign_tag(ov)
+        b = dict(base, setup="mixed", mix=mix, tag=tag, probe_size=probe_size or P["L"], needle=needle,
+                 target="countdown" if needle == "countdown" else "gsm8k")
+        top = ov.pop("top_frac", None) or 0.15
+        b.update(ov)
+        g = dict(b, method="grad", depth=None, candG=candG, probeG=16, probe_ema=0.5, top_frac=top, score="cos")
+        cs = [dict(b, method="random"), dict(b, method="learn", candG=candG, top_frac=top), g]
         if na:
             cs.append(dict(g, noise_aware="eb"))
         if eqc:

@@ -52,9 +52,24 @@ def _gen_counts(prompts, comps, G):
 
 # ---------------------------------------------------------------- rewards
 def rewards_item(gen, comps, item, smoke=False):
+    """0/1 reward per answer. Items marked "corrupt" (noisy-reward pools, as in GradAlign's
+    scenario 1) get coin-flip rewards that ignore the answer: Bernoulli(0.5) from the global
+    numpy RNG (part of the checkpoint), so their expected policy gradient is exactly zero."""
+    if item.get("corrupt"):
+        return (np.random.random(len(comps)) < 0.5).astype(float)
     if smoke:                                         # tiny random model: deterministic pseudo-reward
         return np.array([float(sum(c) % 3 == 0) for c in comps])
     return np.array([DOM.check(gen.decode(c), item) for c in comps])
+
+
+def answer_logprobs(model, item, comps, device, cfg):
+    """log pi(answer) per answer: the token sum (loss_agg 'sum', default) or the per-token mean
+    (loss_agg 'tok': each answer divided by its own length, which is roughly what GradAlign's
+    token-mean loss over mini-batches of similar-length answers does)."""
+    lp = seq_logprobs(model, item["ids"], comps, device)
+    if cfg.get("loss_agg", "sum") == "tok":
+        lp = lp / torch.tensor([max(1, len(c)) for c in comps], device=lp.device, dtype=lp.dtype)
+    return lp
 
 
 # ---------------------------------------------------------------- per-answer gradients
@@ -159,7 +174,7 @@ class GroupGrad:
             zero_grad(self.params)
             for s in range(0, len(nz), cfg["micro"]):            # still need the summed gradient in .grad
                 sub = nz[s:s + cfg["micro"]]
-                lp = seq_logprobs(self.model, item["ids"], [comps[i] for i in sub], device)
+                lp = answer_logprobs(self.model, item, [comps[i] for i in sub], device, cfg)
                 a = torch.tensor([adv[i] for i in sub], device=device, dtype=lp.dtype)
                 (GRAD_SCALE * (a * lp).sum() / G).backward()
             return S
@@ -168,14 +183,14 @@ class GroupGrad:
             sub = nz[s:s + cfg["micro"]]
             if per_answer:
                 with self.ps:
-                    lp = seq_logprobs(self.model, item["ids"], [comps[i] for i in sub], device)
+                    lp = answer_logprobs(self.model, item, [comps[i] for i in sub], device, cfg)
                     a = torch.tensor([adv[i] for i in sub], device=device, dtype=lp.dtype)
                     (GRAD_SCALE * (a * lp).sum() / G).backward()
                 rows = self.ps.flat(len(sub), device)               # = GRAD_SCALE * a_i / G * s_i
                 scale = torch.tensor([float(GRAD_SCALE * adv[i] / G) for i in sub], device=device, dtype=torch.float32)
                 S[sub] = rows / scale[:, None]
             else:
-                lp = seq_logprobs(self.model, item["ids"], [comps[i] for i in sub], device)
+                lp = answer_logprobs(self.model, item, [comps[i] for i in sub], device, cfg)
                 a = torch.tensor([adv[i] for i in sub], device=device, dtype=lp.dtype)
                 (GRAD_SCALE * (a * lp).sum() / G).backward()
         return S
@@ -185,7 +200,7 @@ class GroupGrad:
         S = torch.zeros(G, sum(p.numel() for p in self.params), device=self.device)
         for i in nz:
             zero_grad(self.params)
-            lp = seq_logprobs(self.model, item["ids"], [comps[i]], self.device)
+            lp = answer_logprobs(self.model, item, [comps[i]], self.device, self.cfg)
             (GRAD_SCALE * lp.sum()).backward()
             S[i] = flat_grad(self.params)
         zero_grad(self.params)
@@ -288,9 +303,10 @@ def train_step(model, gen, opt, scaler, items, device, cfg, comp):
         add(comp, "train", bwd_seqs=len(nz), bwd_tokens=int(sum(len(x["ids"]) + len(cs[i]) for i in nz)))
         for s in range(0, len(nz), cfg["micro"]):
             sub = nz[s:s + cfg["micro"]]
-            lp = seq_logprobs(model, x["ids"], [cs[i] for i in sub], device)
+            lp = answer_logprobs(model, x, [cs[i] for i in sub], device, cfg)
             a = torch.tensor([adv[i] for i in sub], device=device, dtype=lp.dtype)
-            loss = -(a * lp).sum() / G / len(items) / cfg["max_new"]
+            norm = 1.0 if cfg.get("loss_agg", "sum") == "tok" else cfg["max_new"]   # tok: already per token
+            loss = -(a * lp).sum() / G / len(items) / norm
             scaler.scale(loss).backward()
     gnorm = None
     if active:

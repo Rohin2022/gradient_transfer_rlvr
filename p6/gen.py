@@ -7,8 +7,9 @@ Generation backends
   "hf"  : Hugging Face generate with big left-padded batches. Slower, always works.
   "auto": try vLLM; if it is missing or fails to start, use HF. If vLLM fails later
           during a run, the run switches to HF and keeps going.
-Sampling uses the model's own distribution (temperature 1, no top-k/top-p, no
+Sampling uses the model's own distribution by default (temperature 1, no top-k/top-p, no
 repetition penalty), so the samples match the policy whose log-probs we differentiate.
+get_generator(temperature=, top_p=) changes this (GradAlign samples at 0.7 / 0.95).
 """
 import os
 import re
@@ -90,6 +91,7 @@ class Generator:
         self.model, self.tok, self.device = model, tok, device
         self.gen_batch, self.work_dir, self.version, self.synced = gen_batch, work_dir, 0, -1
         self.llm = None
+        self.temperature, self.top_p = 1.0, 1.0       # sampling for non-greedy generation (set by get_generator)
         self.backend = "hf"
         if backend in ("auto", "vllm") and device.type == "cuda" and model.model_name != "tiny-random":
             try:
@@ -133,7 +135,7 @@ class Generator:
     def _vllm(self, prompts, G, max_new, greedy, stops):
         from vllm import SamplingParams
         kw = dict(n=G, max_tokens=max_new, stop_token_ids=list(self.model.eos_ids), repetition_penalty=1.0,
-                  top_p=1.0, temperature=0.0 if greedy else 1.0)
+                  top_p=1.0 if greedy else self.top_p, temperature=0.0 if greedy else self.temperature)
         if stops:
             kw["stop"] = stops
         sp = SamplingParams(**kw)
@@ -173,7 +175,7 @@ class Generator:
             for r, p in enumerate(rows):
                 ids[r, T - len(p):] = torch.tensor(p); att[r, T - len(p):] = 1
             ids, att = ids.to(self.device), att.to(self.device)
-            kw = dict(do_sample=False) if greedy else dict(do_sample=True, temperature=1.0, top_p=1.0, top_k=0)
+            kw = dict(do_sample=False) if greedy else dict(do_sample=True, temperature=self.temperature, top_p=self.top_p, top_k=0)
             sc = None
             if stops:
                 class _Stop(StoppingCriteria):
@@ -238,9 +240,10 @@ _CACHE = {}
 
 
 def get_generator(model, tok, device, backend="auto", work_dir=".", gen_batch=512, vllm_mem=0.30,
-                  max_model_len=2048, seed=0):
+                  max_model_len=2048, seed=0, temperature=1.0, top_p=1.0):
     """One generator (and one vLLM engine) per process and base model, reused across jobs:
-    vLLM does not free GPU memory reliably when an engine is deleted."""
+    vLLM does not free GPU memory reliably when an engine is deleted. temperature / top_p apply to
+    sampled (non-greedy) answers; 1.0 / 1.0 = the policy's own distribution (GradAlign: 0.7 / 0.95)."""
     key = (model.model_name, backend)
     g = _CACHE.get(key)
     if g is None:
@@ -248,5 +251,6 @@ def get_generator(model, tok, device, backend="auto", work_dir=".", gen_batch=51
         _CACHE[key] = g
     else:
         g.model, g.tok, g.work_dir, g.gen_batch = model, tok, work_dir, gen_batch
+    g.temperature, g.top_p = float(temperature), float(top_p)
     g.weights_changed()
     return g

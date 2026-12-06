@@ -7,6 +7,9 @@ Domain sweep (results in results_domains/ unless --out is given):
   python run.py mathonly NODE_ID N_NODES --full ...      (same arms on the MATH-only pool)
   python run.py datacheck                                 (build both pools, test every reward checker)
   python run.py evalcurve NODE_ID N_NODES --dirs "results/rlvr_nogsm_probe512xdef_node*"
+  python run.py mathfrac NODE_ID N_NODES --full --needle countdown --fracs 0.12 --distractors math ...
+        (GradAlign-style setups: --corrupt 0.5 for coin-flip rewards, --temp 0.7 --top_p 0.95,
+         --loss_agg tok, --max_new, --model, --top_frac)
   --smoke runs the domain sweep with a tiny random model on made-up data on the CPU."""
 import argparse
 import os
@@ -36,8 +39,18 @@ def main():
                     "(AUC/ICC are also reported for every halving down to 4)")
     ap.add_argument("--candG", type=int, default=8, help="mathfrac: answers per candidate when rescoring in training")
     ap.add_argument("--screen_only", action="store_true", help="mathfrac: run only the no-training screen job(s)")
-    ap.add_argument("--needle", default="math", choices=["math", "gsm8k"],
-                    help="mathfrac: the relevant domain mixed into the distractors (gsm8k = GSM8K train outside the probe)")
+    ap.add_argument("--needle", default="math", choices=["math", "gsm8k", "countdown"],
+                    help="mathfrac: the relevant domain mixed into the distractors (gsm8k = GSM8K train outside the probe; "
+                         "countdown = Countdown puzzles, and the probe and main test become Countdown too)")
+    # GradAlign-style knobs (mathfrac); each one is added to the job and folder names when set
+    ap.add_argument("--corrupt", type=float, default=0.0, help="mathfrac: share of the pool with coin-flip rewards")
+    ap.add_argument("--temp", type=float, default=1.0, help="mathfrac: sampling temperature (GradAlign 0.7)")
+    ap.add_argument("--top_p", type=float, default=1.0, help="mathfrac: sampling top-p (GradAlign 0.95)")
+    ap.add_argument("--loss_agg", default="sum", choices=["sum", "tok"],
+                    help="mathfrac: log-prob summed over tokens (sum) or per-token mean per answer (tok, GradAlign-like)")
+    ap.add_argument("--max_new", type=int, default=0, help="mathfrac: max answer tokens (default 400)")
+    ap.add_argument("--model", default="", help="mathfrac: base model (default Qwen/Qwen2.5-0.5B-Instruct)")
+    ap.add_argument("--top_frac", type=float, default=0.0, help="mathfrac: share kept by selection (default 0.15)")
     ap.add_argument("--dirs", default="", help="evalcurve: comma-separated globs of results folders")
     ap.add_argument("--pool_gsm", type=float, default=None, help="share of GSM8K train prompts in the RL pool (0 = MATH only)")
     ap.add_argument("--pool_size", type=int, default=0)
@@ -149,9 +162,17 @@ def domain_sweep(a, SEEDS):
         fracs = tuple(float(f) for f in a.fracs.split(","))
         dis = tuple(a.distractors.split(","))
         for d in dis:
-            assert d in DOM.DOMAINS and d != "math", f"distractor {d} must be one of {DOM.DOMAINS[1:]}"
+            assert d in DOM.DOMAINS and d != a.needle, f"distractor {d} must be a domain other than the needle"
+        over = dict(corrupt=a.corrupt, temperature=a.temp, top_p=a.top_p, loss_agg=a.loss_agg)
+        if a.max_new:
+            over["max_new"] = a.max_new
+            over["eval_max_new"] = max(a.max_new, 512)
+        if a.model:
+            over["model"] = a.model
+        if a.top_frac:
+            over["top_frac"] = a.top_frac
         cells, budgets = SW.mathfrac_arms(mode, fracs, dis, a.eqc, a.na, not a.no_screen, a.needle, a.screen_only, a.screen_candG,
-                                          a.candG, a.probe_size or None)
+                                          a.candG, a.probe_size or None, over=over)
     else:
         cells, budgets = SW.arms(mode, tiers, setup)
     for c in cells:
@@ -172,6 +193,9 @@ def domain_sweep(a, SEEDS):
         tag = "_" + a.distractors.replace(",", "+") + tag
     if a.exp == "mathfrac" and a.needle != "math":
         tag = f"_needle-{a.needle}" + tag
+    if a.exp == "mathfrac":
+        tag = SW.gradalign_tag(dict(corrupt=a.corrupt, temperature=a.temp, top_p=a.top_p, loss_agg=a.loss_agg,
+                                    max_new=a.max_new, model=a.model, top_frac=a.top_frac)) + tag
     if a.mix and a.exp == "mixed":
         tag = "_mix" + a.mix.replace(":", "").replace(",", "_").replace(".", "") + tag
     out = os.path.join(a.out or "results_domains", a.exp + tag + f"_node{a.node_id}")

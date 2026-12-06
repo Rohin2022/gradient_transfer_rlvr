@@ -8,8 +8,12 @@ Domains (all answers are checked by code, no model judge)
   arc       ARC-Easy + ARC-Challenge multiple choice science (allenai/ai2_arc), letter answer (unrelated)
   gsm8k     GSM8K train (only if given a weight; off by default)
 
-The probe and the test set are always GSM8K (train / test). Every pool item carries
-"domain" and "kind" (num | countdown | knights | mc); `check(text, item)` is the reward.
+The probe and the test set are GSM8K (train / test) by default; with cfg["target"] = "countdown"
+both are freshly generated Countdown puzzles (GradAlign's scenario 2: probe, test and needle are
+the same task), disjoint from each other, the pool and the held-out sets. cfg["corrupt"] = f marks a
+fixed random share f of the pool "corrupt": those items get coin-flip rewards (rl_mixed.rewards_item;
+GradAlign's scenario 1). Every pool item carries "domain" and "kind"
+(num | countdown | knights | mc); `check(text, item)` is the reward.
 
 Held-out evaluation sets per domain (`eval_sets`) are the same for every setup and
 seed, and never overlap any pool: MATH items outside the MATH-only pool, SVAMP test,
@@ -377,15 +381,32 @@ def parse_mix(s):
     return out
 
 
+def _mark_corrupt(pool, cfg):
+    """Mark a fixed share cfg["corrupt"] of the pool (same items for every seed and arm of a data_seed)."""
+    f = float(cfg.get("corrupt", 0) or 0)
+    if f <= 0:
+        return
+    idx = random.Random(f"{cfg['data_seed']}-corrupt").sample(range(len(pool)), int(round(f * len(pool))))
+    for i in idx:
+        pool[i]["corrupt"] = True
+
+
 def build_sets(cfg):
     """Returns probe (GSM8K train), pool (setup-dependent), test (GSM8K test) and
     evals {domain: items} (held out, identical for every setup).
     cfg["setup"] = "mixed": pool drawn per domain with weights cfg["mix"].
     cfg["setup"] = "math" : pool identical to data.rl_sets with pool_gsm_frac=0 (the MATH-only runs)."""
     n_eval = cfg.get("domain_eval_size", 150)
+    target = cfg.get("target", "gsm8k")
+    assert target in ("gsm8k", "countdown"), target
     if cfg["data"] == "synthetic":
-        probe = _tag(D._synthetic_rl(cfg["probe_size"], 1, "gsm8k"), "gsm8k")
-        test = _tag(D._synthetic_rl(cfg.get("test_size") or 64, 3, "gsm8k"), "gsm8k")
+        if target == "countdown":
+            probe = countdown_items(cfg["probe_size"], "syn-probe-countdown")
+            test = countdown_items(cfg.get("test_size") or 64, "syn-test-countdown",
+                                   exclude={x["question"] for x in probe})
+        else:
+            probe = _tag(D._synthetic_rl(cfg["probe_size"], 1, "gsm8k"), "gsm8k")
+            test = _tag(D._synthetic_rl(cfg.get("test_size") or 64, 3, "gsm8k"), "gsm8k")
         n = _split_counts(cfg["mix"] if cfg["setup"] == "mixed" else {"math": 1.0}, cfg["pool_size"])
         gen = dict(math=lambda k, s: _syn_num(k, s, "math"), svamp=lambda k, s: _syn_num(k, s, "svamp"),
                    gsm8k=lambda k, s: _syn_num(k, s, "gsm8k"), arc=lambda k, s: _syn_mc(k, s),
@@ -394,6 +415,7 @@ def build_sets(cfg):
         pool = [x for d, k in n.items() for x in gen[d](k, seeds[d])]
         random.Random(cfg["data_seed"]).shuffle(pool)
         evals = {d: gen[d](min(n_eval, 16), 5000 + i) for i, d in enumerate(["math", "svamp", "countdown", "knights", "arc"])}
+        _mark_corrupt(pool, cfg)
         return probe, pool, test, evals
 
     rng = random.Random(cfg["data_seed"])
@@ -412,6 +434,12 @@ def build_sets(cfg):
     sv_tr, sv_te = svamp("train"), svamp("test")
     arc_tr, arc_te = arc("train"), arc("test")
     cd_eval = countdown_items(n_eval, f"eval-countdown-{EVAL_SEED}")
+    cd_held = {x["question"] for x in cd_eval}
+    if target == "countdown":                            # probe and test = Countdown, disjoint from everything else
+        probe = countdown_items(cfg["probe_size"], f"probe-countdown-{EVAL_SEED}", exclude=cd_held)
+        cd_held |= {x["question"] for x in probe}
+        test = countdown_items(cfg.get("test_size") or 500, f"test-countdown-{EVAL_SEED}", exclude=cd_held)
+        cd_held |= {x["question"] for x in test}
     kk_eval = knights_items(n_eval, f"eval-knights-{EVAL_SEED}")
     evals = dict(math=_tag(math_eval, "math"),
                  svamp=random.Random(EVAL_SEED).sample(sv_te, min(n_eval, len(sv_te))),
@@ -435,14 +463,18 @@ def build_sets(cfg):
             elif d == "gsm8k":
                 src = _tag(tr[PROBE_MAX:PROBE_MAX + k], "gsm8k")
             elif d == "countdown":
-                src = countdown_items(k, f"{cfg['data_seed']}-countdown", exclude={x["question"] for x in cd_eval})
+                src = countdown_items(k, f"{cfg['data_seed']}-countdown", exclude=cd_held)
             elif d == "knights":
                 src = knights_items(k, f"{cfg['data_seed']}-knights", exclude={x["question"] for x in kk_eval})
             assert len(src) == k, f"domain {d}: wanted {k} items, got {len(src)}"
             pool += src
         random.Random(f"{cfg['data_seed']}-pool").shuffle(pool)
+    _mark_corrupt(pool, cfg)
     num_like = [x for x in probe + pool if x.get("kind", "num") == "num"]
     D.check_no_overlap(num_like, test)
+    if target == "countdown":
+        cq = {x["question"] for x in test}
+        assert not (cq & {x["question"] for x in probe + pool}), "Countdown test overlaps the probe or the pool"
     pq = {D._norm(x["question"]) for x in pool}
     for d, items in evals.items():
         both = pq & {D._norm(x["question"]) for x in items}

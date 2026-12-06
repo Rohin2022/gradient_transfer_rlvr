@@ -44,8 +44,21 @@ MIX_DEFAULTS.update(
     setup="mixed", mix=dict(DOM.DEFAULT_MIX), domain_eval_size=150, probe_size=512, pool_gsm_frac=0.0,
     eval_every=15, eval_at=[], noise_aware="", na_d0=None, judge=True, judge_fracs=[0.05, 0.15],
     rescore_ckpt=True, save_every=10, smoke_reward=False, tag="",
-    needle="math",          # domain whose share / AUC is tracked as "the relevant data" (math or gsm8k)
+    needle="math",          # domain whose share / AUC is tracked as "the relevant data" (math, gsm8k or countdown)
+    target="gsm8k",         # probe + main test task: gsm8k, or countdown (GradAlign scenario 2)
+    corrupt=0.0,            # share of pool items with coin-flip rewards (GradAlign scenario 1)
+    temperature=1.0, top_p=1.0,   # sampling for all non-greedy answers (GradAlign: 0.7 / 0.95)
+    loss_agg="sum",         # 'sum' = log-prob summed over tokens; 'tok' = per-token mean per answer (GradAlign-like)
 )
+
+
+def positives(pool, cfg):
+    """The 'relevant' items whose share / AUC we track: clean items when part of the pool is corrupt,
+    otherwise the needle domain. Returns (bool array, label)."""
+    corrupt = np.array([bool(x.get("corrupt")) for x in pool])
+    if corrupt.any():
+        return ~corrupt, "clean"
+    return np.array([x["domain"] == cfg["needle"] for x in pool]), cfg["needle"]
 
 
 def job_name(cfg):
@@ -87,7 +100,8 @@ def _quantiles(vals, dom, doms):
 
 def base_eval(gen, sets, cfg, root):
     key = (f"base_eval_{cfg['model'].replace('/', '_')}_{cfg['setup']}_{len(sets['gsm8k_test'])}_"
-           f"{cfg['domain_eval_size']}_{cfg['eval_max_new']}.json")
+           f"{cfg['domain_eval_size']}_{cfg['eval_max_new']}"
+           + ("" if cfg.get("target", "gsm8k") == "gsm8k" else f"_{cfg['target']}") + ".json")
     path = os.path.join(root, key)
     if os.path.exists(path):
         return json.load(open(path))
@@ -131,7 +145,7 @@ def run(cfg_over, root):
     sets = dict(gsm8k_test=test, **{f"{d}_eval": v for d, v in evals.items()})
     for x in probe + pool + [y for v in sets.values() for y in v]:
         x["ids"] = rl_prompt_ids(tok, x["question"], cfg["max_prompt"])
-    keep = ("domain", "source", "question", "answer")
+    keep = ("domain", "source", "question", "answer", "corrupt")
     for fname, items in (("pool.json", pool), ("probe.json", probe)):
         if not os.path.exists(os.path.join(out, fname)):
             C.write_json(os.path.join(out, fname), [dict(i=i, prompt_tokens=len(x["ids"]), **{k: x.get(k, "") for k in keep})
@@ -142,8 +156,11 @@ def run(cfg_over, root):
     dom = np.array([x["domain"] for x in pool])
     doms = sorted(set(dom.tolist()))
     pool_frac = {d: float(np.mean(dom == d)) for d in doms}
+    pos, pos_label = positives(pool, cfg)
+    corrupt = np.array([bool(x.get("corrupt")) for x in pool])
     gen = get_generator(model, tok, device, cfg["backend"], out, cfg["gen_batch"], cfg["vllm_mem"],
-                        max_model_len=cfg["max_prompt"] + max(cfg["max_new"], cfg["eval_max_new"]) + 8, seed=cfg["seed"])
+                        max_model_len=cfg["max_prompt"] + max(cfg["max_new"], cfg["eval_max_new"]) + 8, seed=cfg["seed"],
+                        temperature=cfg["temperature"], top_p=cfg["top_p"])
     params = C.trainable_lora(model)
     n_base = sum(p.numel() for n, p in model.named_parameters() if "lora_" not in n)
     opt = torch.optim.AdamW(params, lr=cfg["lr"], weight_decay=0.0)
@@ -163,13 +180,13 @@ def run(cfg_over, root):
                                              RM.evaluate(gen, sets, cfg["eval_max_new"], state["compute"],
                                                          cfg["smoke_reward"]).items()}
         C.write_json(os.path.join(out, "eval_correct", f"step{step}.json"), {n: v["correct"] for n, v in res.items()})
-        rec = dict(step=step, gsm8k=res["gsm8k_test"]["acc"],
+        rec = dict(step=step, gsm8k=res["gsm8k_test"]["acc"], target=cfg["target"],
                    dom={n[:-5]: v["acc"] for n, v in res.items() if n.endswith("_eval")},
                    cum=RM.totals(state["compute"], n_base), wall_min=state["wall_s"] / 60, eval_s=time.time() - t0,
                    note="base model" if base is not None else "")
         C.log_jsonl(epath, rec)
         state["evals"].append(dict(step=step, gsm8k=rec["gsm8k"], dom=rec["dom"], answers=rec["cum"]["answers"]))
-        print(f"[{name}] eval step {step}: GSM8K {rec['gsm8k']:.4f} | " +
+        print(f"[{name}] eval step {step}: {cfg['target']} test {rec['gsm8k']:.4f} | " +
               " ".join(f"{d} {v:.3f}" for d, v in rec["dom"].items()), flush=True)
         return res
 
@@ -263,7 +280,7 @@ def run(cfg_over, root):
                     alt[rule] = dict(overlap=len(set(a_sel.tolist()) & set(sel.tolist())) / k,
                                      dom={d: float(np.mean(dom[a_sel] == d)) for d in doms},
                                      p=float(st["p"][a_sel].mean()),
-                                     auc_needle=SC.auc(st[rule], dom == cfg["needle"]))
+                                     auc_needle=SC.auc(st[rule], pos))
             p = st["p"]
             lens = sc["lens"].astype(float)
             rec = dict(cons, selected=sel.tolist(), selected_p=p[sel].tolist(),
@@ -271,7 +288,8 @@ def run(cfg_over, root):
                        dom_p=_domain_stats(p, dom, doms), dom_zero_signal=_domain_stats((p == 0) | (p == 1), dom, doms),
                        dom_len=_domain_stats(lens.mean(1), dom, doms), dom_trunc=_domain_stats(sc["trunc"].mean(1), dom, doms),
                        dom_score_mean=_domain_stats(s, dom, doms), dom_score_q=_quantiles(s, dom, doms),
-                       sel_p_mean=float(p[sel].mean()), auc_needle=SC.auc(s, dom == cfg["needle"]), needle=cfg["needle"], sel_zero_signal=float(np.mean((p[sel] == 0) | (p[sel] == 1))),
+                       sel_p_mean=float(p[sel].mean()), auc_needle=SC.auc(s, pos), needle=pos_label,
+                       sel_corrupt=float(corrupt[sel].mean()), pool_corrupt=float(corrupt.mean()), sel_zero_signal=float(np.mean((p[sel] == 0) | (p[sel] == 1))),
                        alt_rules=alt, **pinfo)
             if need:
                 rec.update(na_fit=dict(mu_zeta=st["mu_zeta"], tau2_zeta=st["tau2_zeta"], shrink_mean=st["shrink_mean"],
@@ -301,7 +319,8 @@ def run(cfg_over, root):
                                     sel_domain=rec["sel_domain"], cum=RM.totals(state["compute"], n_base),
                                     **{a: b for a, b in cons.items() if a not in ("step", "k")}))
             print(f"[{name}] step {step}: rescored in {sum(tm.t.values()):.0f}s; selected " +
-                  ", ".join(f"{d} {v:.2f}" for d, v in rec["sel_domain"].items()) + f"; mean p {p[sel].mean():.2f}",
+                  ", ".join(f"{d} {v:.2f}" for d, v in rec["sel_domain"].items()) + f"; mean p {p[sel].mean():.2f}" +
+                  (f"; corrupt {rec['sel_corrupt']:.2f} (pool {rec['pool_corrupt']:.2f})" if corrupt.any() else ""),
                   flush=True)
         # ---------- train ----------
         cand = state["selected"] if state["selected"] is not None else list(range(Q))
@@ -314,7 +333,7 @@ def run(cfg_over, root):
         bd = dom[idx]
         prw = np.array(stt["prompt_rewards"])
         rec = dict(step=state["step"], **stt, step_s=time.time() - t0, batch_idx=[int(i) for i in idx],
-                   batch_domain={d: int(np.sum(bd == d)) for d in doms},
+                   batch_domain={d: int(np.sum(bd == d)) for d in doms}, batch_corrupt=int(corrupt[idx].sum()),
                    batch_domain_reward={d: float(prw[bd == d].mean()) for d in doms if np.any(bd == d)})
         state["wall_s"] += time.time() - t_loop
         rec["cum"] = RM.totals(state["compute"], n_base)
@@ -333,6 +352,9 @@ def run(cfg_over, root):
     res = do_eval(cfg["steps"])
     tot = RM.totals(state["compute"], n_base)
     summ = dict(name=name, cell=name.rsplit("_s", 1)[0], seed=cfg["seed"], setup=cfg["setup"], method=m,
+                target=cfg["target"], corrupt=cfg["corrupt"], temperature=cfg["temperature"], top_p=cfg["top_p"],
+                loss_agg=cfg["loss_agg"], model=cfg["model"],
+                train_corrupt_share=float(np.dot(state["train_counts"], corrupt) / max(1, sum(state["train_counts"]))),
                 score=cfg["score"], noise_aware=cfg["noise_aware"], probe_size=cfg["probe_size"], probeG=cfg["probeG"],
                 candG=cfg["candG"], R=cfg["R"], top_frac=cfg["top_frac"], steps=cfg["steps"],
                 base_acc=state["base"]["gsm8k_test"], final_acc=res["gsm8k_test"]["acc"],
@@ -351,7 +373,7 @@ def run(cfg_over, root):
     C.write_json(os.path.join(out, "summary.json"), summ)
     if os.path.exists(ck):
         os.remove(ck)
-    print(f"[{name}] DONE  GSM8K test {summ['base_acc']:.4f} -> {summ['final_acc']:.4f}  "
+    print(f"[{name}] DONE  {cfg['target']} test {summ['base_acc']:.4f} -> {summ['final_acc']:.4f}  "
           f"(answers generated for training+selection: {tot['answers']})", flush=True)
     del model
     if torch.cuda.is_available():
@@ -379,20 +401,26 @@ def screen(cfg_over, root):
     for x in probe + pool:
         x["ids"] = rl_prompt_ids(tok, x["question"], cfg["max_prompt"])
     C.write_json(os.path.join(out, "pool.json"), [dict(i=i, domain=x["domain"], source=x.get("source", ""),
-                                                       question=x["question"], answer=x["answer"]) for i, x in enumerate(pool)])
+                                                       question=x["question"], answer=x["answer"], corrupt=bool(x.get("corrupt")))
+                                                  for i, x in enumerate(pool)])
     gen = get_generator(model, tok, device, cfg["backend"], out, cfg["gen_batch"], cfg["vllm_mem"],
-                        max_model_len=cfg["max_prompt"] + max(cfg["max_new"], cfg["eval_max_new"]) + 8, seed=cfg["seed"])
+                        max_model_len=cfg["max_prompt"] + max(cfg["max_new"], cfg["eval_max_new"]) + 8, seed=cfg["seed"],
+                        temperature=cfg["temperature"], top_p=cfg["top_p"])
     comp = RM.new_compute(); tm = C.Timer(device)
     gT, h1, h2, probe_p, pinfo = RM.probe_gradient(model, gen, probe, cfg["probeG"], cfg["depth"], device, cfg, tm, comp)
     dirs = [gT, h1, h2]; norms = [float(v.norm()) for v in dirs]
     sc = RM.score_pool(model, gen, pool, dirs, cfg["candG"], cfg["depth"], device, cfg, tm, comp, need_grad=True)
-    dom = np.array([x["domain"] for x in pool]); is_m = dom == cfg["needle"]
+    dom = np.array([x["domain"] for x in pool]); is_m, pos_label = positives(pool, cfg)
     r = sc["r"].astype(float); G = r.shape[1]; h = G // 2
     full = SC.candidate_stats(r, sc["t"][:, :, 0], sc["gram"], norms[0])
     A = SC.candidate_stats(r[:, :h], sc["t"][:, :h, 0], sc["gram"][:, :h, :h], norms[0])
     B = SC.candidate_stats(r[:, h:], sc["t"][:, h:, 0], sc["gram"][:, h:, h:], norms[0])
     rules = [x for x in ["learn", "cos", "dot", "na", "jk"] if x in full]
-    res = dict(name=name, mix=cfg["mix"], pool=len(pool), needle=cfg["needle"], needle_share=float(is_m.mean()), candG=G, **pinfo,
+    res = dict(name=name, mix=cfg["mix"], pool=len(pool), needle=pos_label, needle_share=float(is_m.mean()), candG=G,
+               target=cfg["target"], corrupt=cfg["corrupt"], temperature=cfg["temperature"], top_p=cfg["top_p"],
+               loss_agg=cfg["loss_agg"], model=cfg["model"], max_new=cfg["max_new"],
+               trunc_by_domain={d: float(sc["trunc"][dom == d].mean()) for d in sorted(set(dom.tolist()))},
+               len_by_domain={d: float(sc["lens"][dom == d].mean()) for d in sorted(set(dom.tolist()))}, **pinfo,
                probe_rel_full_sb=2 * pinfo["probe_half_cos"] / (1 + pinfo["probe_half_cos"]),
                p_by_domain={d: float(r[dom == d].mean()) for d in sorted(set(dom.tolist()))},
                zero_signal_by_domain={d: float(np.mean((full["p"][dom == d] == 0) | (full["p"][dom == d] == 1)))
@@ -432,10 +460,10 @@ def screen(cfg_over, root):
                             needle_share_top15=float(is_m[SC.topk(stats_at[L][rl_], kk, rng)].mean()))
         res["by_G"][str(L)] = row
     res["compute"] = RM.totals(comp); res["seconds"] = tm.t
-    np.savez_compressed(os.path.join(out, "screen_scores.npz"), domain=dom, r=sc["r"], lens=sc["lens"], t=sc["t"],
+    np.savez_compressed(os.path.join(out, "screen_scores.npz"), domain=dom, positive=is_m, r=sc["r"], lens=sc["lens"], t=sc["t"],
                         gram=sc["gram"], **{f"full_{k}": v for k, v in full.items() if isinstance(v, np.ndarray)})
     C.write_json(os.path.join(out, "screen.json"), res)
-    print(f"[{name}] {cfg['needle']} share {res['needle_share']:.2f}; AUC {cfg['needle']} vs rest / ICC halves: " +
+    print(f"[{name}] {pos_label} share {res['needle_share']:.2f}; AUC {pos_label} vs rest / ICC halves: " +
           "  ".join(f"{k} {v['auc_needle']:.2f}/{v['icc_halves']:.2f}" for k, v in res["rules"].items()), flush=True)
     for L, row in res["by_G"].items():
         print(f"[{name}]   {L:>2s} answers per candidate: AUC/ICC " +
