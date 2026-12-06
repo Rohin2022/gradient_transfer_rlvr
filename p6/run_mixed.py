@@ -44,6 +44,7 @@ MIX_DEFAULTS.update(
     setup="mixed", mix=dict(DOM.DEFAULT_MIX), domain_eval_size=150, probe_size=512, pool_gsm_frac=0.0,
     eval_every=15, eval_at=[], noise_aware="", na_d0=None, judge=True, judge_fracs=[0.05, 0.15],
     rescore_ckpt=True, save_every=10, smoke_reward=False, tag="",
+    needle="math",          # domain whose share / AUC is tracked as "the relevant data" (math or gsm8k)
 )
 
 
@@ -262,7 +263,7 @@ def run(cfg_over, root):
                     alt[rule] = dict(overlap=len(set(a_sel.tolist()) & set(sel.tolist())) / k,
                                      dom={d: float(np.mean(dom[a_sel] == d)) for d in doms},
                                      p=float(st["p"][a_sel].mean()),
-                                     auc_math=SC.auc(st[rule], dom == "math"))
+                                     auc_needle=SC.auc(st[rule], dom == cfg["needle"]))
             p = st["p"]
             lens = sc["lens"].astype(float)
             rec = dict(cons, selected=sel.tolist(), selected_p=p[sel].tolist(),
@@ -270,7 +271,7 @@ def run(cfg_over, root):
                        dom_p=_domain_stats(p, dom, doms), dom_zero_signal=_domain_stats((p == 0) | (p == 1), dom, doms),
                        dom_len=_domain_stats(lens.mean(1), dom, doms), dom_trunc=_domain_stats(sc["trunc"].mean(1), dom, doms),
                        dom_score_mean=_domain_stats(s, dom, doms), dom_score_q=_quantiles(s, dom, doms),
-                       sel_p_mean=float(p[sel].mean()), auc_math=SC.auc(s, dom == "math"), sel_zero_signal=float(np.mean((p[sel] == 0) | (p[sel] == 1))),
+                       sel_p_mean=float(p[sel].mean()), auc_needle=SC.auc(s, dom == cfg["needle"]), needle=cfg["needle"], sel_zero_signal=float(np.mean((p[sel] == 0) | (p[sel] == 1))),
                        alt_rules=alt, **pinfo)
             if need:
                 rec.update(na_fit=dict(mu_zeta=st["mu_zeta"], tau2_zeta=st["tau2_zeta"], shrink_mean=st["shrink_mean"],
@@ -361,9 +362,9 @@ def run(cfg_over, root):
 # ---------------------------------------------------------------- no-training screen
 def screen(cfg_over, root):
     """Score the pool ONCE with the base model, candG answers per candidate split in two halves.
-    Per scoring rule: AUC for 'MATH vs the rest' (full answers and each half), ICC between the
-    two halves (how much of the score is the prompt rather than the sampled answers), and the
-    MATH share of the top 5/15/30%. Writes screen.json and screen_scores.npz. No training."""
+    Per scoring rule: AUC for 'needle domain (cfg needle: math or gsm8k) vs the rest' (full answers and
+    each half), ICC between the two halves (how much of the score is the prompt rather than the sampled
+    answers), and the needle share of the top 5/15/30%. Writes screen.json and screen_scores.npz. No training."""
     cfg = dict(MIX_DEFAULTS); cfg.update(cfg_over)
     name = job_name(cfg)
     out = os.path.join(root, name)
@@ -385,31 +386,60 @@ def screen(cfg_over, root):
     gT, h1, h2, probe_p, pinfo = RM.probe_gradient(model, gen, probe, cfg["probeG"], cfg["depth"], device, cfg, tm, comp)
     dirs = [gT, h1, h2]; norms = [float(v.norm()) for v in dirs]
     sc = RM.score_pool(model, gen, pool, dirs, cfg["candG"], cfg["depth"], device, cfg, tm, comp, need_grad=True)
-    dom = np.array([x["domain"] for x in pool]); is_m = dom == "math"
+    dom = np.array([x["domain"] for x in pool]); is_m = dom == cfg["needle"]
     r = sc["r"].astype(float); G = r.shape[1]; h = G // 2
     full = SC.candidate_stats(r, sc["t"][:, :, 0], sc["gram"], norms[0])
     A = SC.candidate_stats(r[:, :h], sc["t"][:, :h, 0], sc["gram"][:, :h, :h], norms[0])
     B = SC.candidate_stats(r[:, h:], sc["t"][:, h:, 0], sc["gram"][:, h:, h:], norms[0])
     rules = [x for x in ["learn", "cos", "dot", "na", "jk"] if x in full]
-    res = dict(name=name, mix=cfg["mix"], pool=len(pool), math_share=float(is_m.mean()), candG=G, **pinfo,
+    res = dict(name=name, mix=cfg["mix"], pool=len(pool), needle=cfg["needle"], needle_share=float(is_m.mean()), candG=G, **pinfo,
                probe_rel_full_sb=2 * pinfo["probe_half_cos"] / (1 + pinfo["probe_half_cos"]),
                p_by_domain={d: float(r[dom == d].mean()) for d in sorted(set(dom.tolist()))},
                zero_signal_by_domain={d: float(np.mean((full["p"][dom == d] == 0) | (full["p"][dom == d] == 1)))
                                       for d in sorted(set(dom.tolist()))}, rules={})
     rng = np.random.default_rng(0)
     for rl_ in rules:
-        e = dict(auc_math=SC.auc(full[rl_], is_m), auc_math_halfA=SC.auc(A[rl_], is_m), auc_math_halfB=SC.auc(B[rl_], is_m),
+        e = dict(auc_needle=SC.auc(full[rl_], is_m), auc_needle_halfA=SC.auc(A[rl_], is_m), auc_needle_halfB=SC.auc(B[rl_], is_m),
                  icc_halves=SC.icc_two(A[rl_], B[rl_]), spearman_halves=SC.spearman(A[rl_], B[rl_]))
         for f in (0.05, 0.15, 0.3):
             kk = max(1, int(round(f * len(pool))))
-            e[f"math_share_top{f}"] = float(is_m[SC.topk(full[rl_], kk, rng)].mean())
+            e[f"needle_share_top{f}"] = float(is_m[SC.topk(full[rl_], kk, rng)].mean())
         res["rules"][rl_] = e
+    # the same numbers with fewer answers per candidate (subsamples of this run): at level L the AUC uses
+    # answers [0, L) and the ICC compares two independent sets [0, L) and [L, 2L); at L = G the ICC is the
+    # Spearman-Brown step-up of the ICC at G/2
+    res["by_G"] = {}
+    L = G
+    levels = []
+    while L >= 4:
+        levels.append(L); L //= 2
+    stats_at = {}
+    for L in sorted(levels):
+        stats_at[L] = full if L == G else SC.candidate_stats(r[:, :L], sc["t"][:, :L, 0], sc["gram"][:, :L, :L], norms[0])
+    for L in sorted(levels):
+        row = {}
+        for rl_ in rules:
+            if 2 * L <= G:
+                o = SC.candidate_stats(r[:, L:2 * L], sc["t"][:, L:2 * L, 0], sc["gram"][:, L:2 * L, L:2 * L], norms[0])
+                icc = SC.icc_two(stats_at[L][rl_], o[rl_])
+                rho = SC.spearman(stats_at[L][rl_], o[rl_])
+            else:                                       # Spearman-Brown step-up (0 if the half value is <= 0)
+                h_ = res["by_G"].get(str(L // 2), {}).get(rl_, {})
+                up = lambda x: (2 * x / (1 + x) if x > 0 else 0.0) if x == x else float("nan")
+                icc, rho = up(h_.get("icc", float("nan"))), up(h_.get("spearman", float("nan")))
+            kk = max(1, int(round(0.15 * len(pool))))
+            row[rl_] = dict(auc=SC.auc(stats_at[L][rl_], is_m), icc=icc, spearman=rho,
+                            needle_share_top15=float(is_m[SC.topk(stats_at[L][rl_], kk, rng)].mean()))
+        res["by_G"][str(L)] = row
     res["compute"] = RM.totals(comp); res["seconds"] = tm.t
     np.savez_compressed(os.path.join(out, "screen_scores.npz"), domain=dom, r=sc["r"], lens=sc["lens"], t=sc["t"],
                         gram=sc["gram"], **{f"full_{k}": v for k, v in full.items() if isinstance(v, np.ndarray)})
     C.write_json(os.path.join(out, "screen.json"), res)
-    print(f"[{name}] MATH share {res['math_share']:.2f}; AUC MATH vs rest / ICC halves: " +
-          "  ".join(f"{k} {v['auc_math']:.2f}/{v['icc_halves']:.2f}" for k, v in res["rules"].items()), flush=True)
+    print(f"[{name}] {cfg['needle']} share {res['needle_share']:.2f}; AUC {cfg['needle']} vs rest / ICC halves: " +
+          "  ".join(f"{k} {v['auc_needle']:.2f}/{v['icc_halves']:.2f}" for k, v in res["rules"].items()), flush=True)
+    for L, row in res["by_G"].items():
+        print(f"[{name}]   {L:>2s} answers per candidate: AUC/ICC " +
+              "  ".join(f"{k} {v['auc']:.2f}/{v['icc']:+.2f}" for k, v in row.items()), flush=True)
     del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()

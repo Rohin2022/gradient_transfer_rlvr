@@ -78,8 +78,9 @@ def est_cost(cfg):
 
 
 def mathfrac_arms(mode="full", fracs=(0.0, 0.1, 0.25, 0.5, 1.0), distractors=("arc",), eqc=False, na=False,
-                  screen=True):
-    """MATH-share dose-response. The pool is MATH (share f) + distractor domains (the rest, split
+                  screen=True, needle="math", screen_only=False, screen_candG=16, candG=8, probe_size=None):
+    """Needle-share dose-response (needle = MATH by default, or GSM8K train items outside the probe for
+    the in-task regime). The pool is the needle (share f) + distractor domains (the rest, split
     equally); the probe stays GSM8K. Per share: a no-training screen (seed 0 only; AUC of each score for
     MATH vs distractor, split-half ICC), then random, learnability and gradient cosine (probe L) at the
     same steps; --na adds the noise-aware arm, --eqc the equal-compute random arm."""
@@ -87,14 +88,15 @@ def mathfrac_arms(mode="full", fracs=(0.0, 0.1, 0.25, 0.5, 1.0), distractors=("a
     cells, budgets = [], {}
     full = lambda c: dict(MIX_DEFAULTS, **c)
     for f in fracs:
-        mix = {"math": f} if f > 0 else {}
+        mix = {needle: f} if f > 0 else {}
         for d in distractors:
             if 1 - f > 0:
                 mix[d] = mix.get(d, 0) + (1 - f) / len(distractors)
-        tag = f"m{f:g}-{'+'.join(distractors)}" if f < 1 else "m1"
-        b = dict(base, setup="mixed", mix=mix, tag=tag, probe_size=P["L"])
-        g = dict(b, method="grad", depth=None, candG=8, probeG=16, probe_ema=0.5, top_frac=0.15, score="cos")
-        cs = [dict(b, method="random"), dict(b, method="learn", candG=8, top_frac=0.15), g]
+        pre = "m" if needle == "math" else "g"
+        tag = f"{pre}{f:g}-{'+'.join(distractors)}" if f < 1 else f"{pre}1"
+        b = dict(base, setup="mixed", mix=mix, tag=tag, probe_size=probe_size or P["L"], needle=needle)
+        g = dict(b, method="grad", depth=None, candG=candG, probeG=16, probe_ema=0.5, top_frac=0.15, score="cos")
+        cs = [dict(b, method="random"), dict(b, method="learn", candG=candG, top_frac=0.15), g]
         if na:
             cs.append(dict(g, noise_aware="eb"))
         if eqc:
@@ -103,8 +105,10 @@ def mathfrac_arms(mode="full", fracs=(0.0, 0.1, 0.25, 0.5, 1.0), distractors=("a
             cs.append(dict(b, method="random", eqc=True, steps=math.ceil(max(sel) / per),
                            eval_at=sorted({math.ceil(v / per) for v in sel} | {full(b)["steps"]}), eval_every=0,
                            save_every=max(10, math.ceil(max(sel) / per) // 20)))
-        if screen:
-            cs.insert(0, dict(b, method="screen", candG=16, probeG=16, screen_only_seed0=True))
+        if screen_only:
+            cs = []
+        if screen or screen_only:
+            cs.insert(0, dict(b, method="screen", candG=screen_candG, probeG=16, screen_only_seed0=True))
         for c in cs:
             if c["method"] != "screen":
                 budgets[job_name(dict(full(c), seed=0)).rsplit("_s", 1)[0]] = planned_answers(full(c))

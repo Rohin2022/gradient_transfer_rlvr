@@ -114,15 +114,20 @@ def main():
 
         sj = [j for j in jobs.values() if j["sel"]]
         if screens:
-            print("\nNo-training screen (base model): AUC of each score for MATH vs the rest / ICC between answer halves"
-                  " / MATH share of the top 15%")
+            print("\nNo-training screen (base model): AUC of each score for the needle domain vs the rest / ICC between"
+                  " answer halves / needle share of the top 15%")
             for j in sorted(screens, key=lambda j: j["cell"]):
                 p_ = os.path.join(j["dir"], "screen.json")
                 if os.path.exists(p_):
                     sc = json.load(open(p_))
-                    print(f"  {j['cell']:40s} MATH {sc['math_share']:.2f}  probe split-half cos {sc['probe_half_cos']:+.3f}  " +
-                          "  ".join(f"{k} {v['auc_math']:.2f}/{v['icc_halves']:+.2f}/{v['math_share_top0.15']:.2f}"
+                    nd = sc.get("needle", "math")
+                    g = lambda v, k: v.get(k.replace("needle", "math"), v.get(k))   # older files used *_math keys
+                    print(f"  {j['cell']:40s} {nd} {g(sc, 'needle_share'):.2f}  probe split-half cos {sc['probe_half_cos']:+.3f}  " +
+                          "  ".join(f"{k} {g(v, 'auc_needle'):.2f}/{v['icc_halves']:+.2f}/{g(v, 'needle_share_top0.15'):.2f}"
                                     for k, v in sc["rules"].items()))
+                    for L, row in sc.get("by_G", {}).items():
+                        print(f"  {'':40s}   {L:>2s} answers/candidate: AUC/ICC/needle share top 15%  " +
+                              "  ".join(f"{k} {v['auc']:.2f}/{v['icc']:+.2f}/{v['needle_share_top15']:.2f}" for k, v in row.items()))
         if sj and any(len(j["sel"][0].get("pool_domain", {})) > 1 for j in sj):
             print("\nShare of the selected prompts by domain: pool share | first rescore -> last rescore")
             for c in cells:

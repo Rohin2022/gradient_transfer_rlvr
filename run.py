@@ -32,6 +32,12 @@ def main():
     ap.add_argument("--eqc", action="store_true", help="mathfrac: add the equal-compute random arm")
     ap.add_argument("--na", action="store_true", help="mathfrac: add the noise-aware gradient arm")
     ap.add_argument("--no_screen", action="store_true", help="mathfrac: skip the no-training screen job")
+    ap.add_argument("--screen_candG", type=int, default=16, help="mathfrac: answers per candidate in the screen "
+                    "(AUC/ICC are also reported for every halving down to 4)")
+    ap.add_argument("--candG", type=int, default=8, help="mathfrac: answers per candidate when rescoring in training")
+    ap.add_argument("--screen_only", action="store_true", help="mathfrac: run only the no-training screen job(s)")
+    ap.add_argument("--needle", default="math", choices=["math", "gsm8k"],
+                    help="mathfrac: the relevant domain mixed into the distractors (gsm8k = GSM8K train outside the probe)")
     ap.add_argument("--dirs", default="", help="evalcurve: comma-separated globs of results folders")
     ap.add_argument("--pool_gsm", type=float, default=None, help="share of GSM8K train prompts in the RL pool (0 = MATH only)")
     ap.add_argument("--pool_size", type=int, default=0)
@@ -144,7 +150,8 @@ def domain_sweep(a, SEEDS):
         dis = tuple(a.distractors.split(","))
         for d in dis:
             assert d in DOM.DOMAINS and d != "math", f"distractor {d} must be one of {DOM.DOMAINS[1:]}"
-        cells, budgets = SW.mathfrac_arms(mode, fracs, dis, a.eqc, a.na, not a.no_screen)
+        cells, budgets = SW.mathfrac_arms(mode, fracs, dis, a.eqc, a.na, not a.no_screen, a.needle, a.screen_only, a.screen_candG,
+                                          a.candG, a.probe_size or None)
     else:
         cells, budgets = SW.arms(mode, tiers, setup)
     for c in cells:
@@ -163,6 +170,8 @@ def domain_sweep(a, SEEDS):
     tag = {"full": "", "fast": "_fast", "smoke": "_smoke"}[mode]
     if a.exp == "mathfrac" and a.distractors != "arc":
         tag = "_" + a.distractors.replace(",", "+") + tag
+    if a.exp == "mathfrac" and a.needle != "math":
+        tag = f"_needle-{a.needle}" + tag
     if a.mix and a.exp == "mixed":
         tag = "_mix" + a.mix.replace(":", "").replace(",", "_").replace(".", "") + tag
     out = os.path.join(a.out or "results_domains", a.exp + tag + f"_node{a.node_id}")
